@@ -2073,14 +2073,14 @@ def _ranking_rows(
     spend: list[MonthReport] = []
     allocated: list[MonthReport] = []
     closing: list[MonthReport] = []
-    for index, month in enumerate(months):
+    for month in months:
         spend_entries: list[ReportEntry] = []
         allocated_entries: list[ReportEntry] = []
         closing_entries: list[ReportEntry] = []
         for report in result.envelopes:
             if not _open_in(report.envelope, month):
                 continue
-            row = report.rows[index]
+            row = row_for(report.rows, month)
             if -row.activity > 0:
                 spend_entries.append(ReportEntry(report.name, -row.activity))
             if row.allocated > 0:

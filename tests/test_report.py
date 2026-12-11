@@ -659,3 +659,23 @@ def test_reports_months_run_newest_first() -> None:
     months = [month.month for month in reports.rows[0].months]
     assert months == sorted(months, reverse=True)
     assert reports.months == tuple(months)
+
+
+def test_reports_rankings_match_their_labeled_month() -> None:
+    """Each ranking column's figures belong to its own month, not a neighbour.
+
+    The columns run newest first, so a positional lookup against the ascending
+    per-envelope rows would line a month's header up with another month's
+    figures.
+    """
+    reports = build_reports(_compute("fund_backfill.bean"))
+    spending = next(row for row in reports.rows if row.title == "Top spending")
+    by_month = {
+        column.month: [(entry.name, entry.amount) for entry in column.entries]
+        for column in spending.months
+    }
+    assert by_month == {
+        date(2024, 1, 1): [("Groceries", D("100"))],
+        date(2024, 2, 1): [("Groceries", D("150"))],
+        date(2024, 3, 1): [],
+    }
