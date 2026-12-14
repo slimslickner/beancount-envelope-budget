@@ -72,7 +72,7 @@ function store_key() {
 
 /** Restore the scroll box, then keep its position saved as it scrolls. */
 function track_scroll() {
-  const box = document.querySelector(".envelope-table-scroll");
+  const box = document.querySelector(".envelope-content");
   if (!box) {
     return;
   }

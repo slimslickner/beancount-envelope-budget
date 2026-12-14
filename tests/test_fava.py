@@ -562,7 +562,7 @@ def test_template_renders_groups() -> None:
     html = _render(
         _extension("parent_groups.bean"), {"month": "2024-01", "months": "2"}
     )
-    assert "envelope-table-scroll" in html
+    assert "envelope-content" in html
     assert "envelope-group" in html
     assert "Living" in html
     assert "Transport" in html
@@ -935,7 +935,7 @@ def test_template_freezes_header_and_footer() -> None:
     html = _render(_extension("basic.bean"), {"month": "2024-01", "months": "1"})
     assert "position: sticky" in html
     assert "border-collapse: separate" in html
-    assert "max-height: min(80vh, calc(100vh - 6rem))" in html
+    assert "max-height: min(80vh, calc(100vh - 8rem))" in html
     assert "bottom: var(--envelope-total-row-height)" in html
 
 
@@ -1341,7 +1341,7 @@ def test_js_module_remembers_scroll() -> None:
     contract: the hook restores the scroll box from sessionStorage (#28).
     """
     source = (Path(fava_ext.__file__).parent / "Envelopes.js").read_text()
-    assert "envelope-table-scroll" in source
+    assert "envelope-content" in source
     assert "sessionStorage" in source
     assert "track_scroll()" in source.split("onExtensionPageLoad(ctx)")[1]
 
@@ -2070,13 +2070,29 @@ def test_reports_tabs_share_the_row() -> None:
     assert "envelope-months" not in nav
 
 
-def test_reports_nav_is_not_sticky() -> None:
-    """The nav only sticks on the grid; the tabs that scroll the page do not."""
+def test_nav_is_sticky_on_every_tab() -> None:
+    """The tab strip is pinned on every tab, above one shared scroll box."""
     html = _render(_extension("basic.bean"), {"view": "monthly_reports"})
-    assert (
-        ".envelope-report:not(:has(.envelope-reports)):not(:has(.envelope-budget)):not(:has(.envelope-history))"
-        " .envelope-nav" in html
+    nav_css = html.split(".envelope-nav {", 1)[1].split("}", 1)[0]
+    assert "position: sticky" in nav_css
+    # The grid-only exception is gone: every tab shares the same nav rule.
+    assert "envelope-report:not(:has(" not in html
+    content_css = html.split(".envelope-content {", 1)[1].split("}", 1)[0]
+    assert "overflow: auto" in content_css
+
+
+def test_every_tab_uses_the_shared_scroll_box() -> None:
+    """Every tab renders the one shared, window-sized scroll container."""
+    tabs = (
+        {"month": "2024-01", "months": "1"},
+        {"view": "monthly_reports"},
+        {"view": "budget", "month": "2024-01"},
+        {"view": "envelope", "envelope": "Groceries"},
     )
+    for params in tabs:
+        html = _render(_extension("basic.bean"), params)
+        assert html.count('class="envelope-content"') == 1, params
+        assert '<div class="envelope-nav">' in html, params
 
 
 def test_reports_rows_share_one_scroll() -> None:

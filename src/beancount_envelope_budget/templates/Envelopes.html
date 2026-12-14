@@ -62,12 +62,28 @@
       .envelope-report {
         --envelope-total-row-height: 1.9rem;
         --envelope-header-row-height: 2rem;
+        /* A column: the nav sits above a single scroll box, so the tabs stay
+           put while the content scrolls in the window rather than the page. */
+        display: flex;
+        flex-direction: column;
       }
-      /* A self-contained scroll box, so the header (and footer) can stay put
-         while the middle rows scroll, vertically or horizontally. */
-      .envelope-table-scroll {
+      /* The one scroll box every tab shares. It is sized to the window, so the
+         nav and Fava's own chrome stay put while the content scrolls inside
+         it, vertically or horizontally. */
+      .envelope-content {
+        flex: 1 1 auto;
+        min-height: 0;
         overflow: auto;
-        max-height: min(80vh, calc(100vh - 6rem));
+        max-height: min(80vh, calc(100vh - 8rem));
+      }
+      /* One cell padding for every tab, so the tables read the same. */
+      .envelope-content table th,
+      .envelope-content table td {
+        padding: 0.25rem 0.75rem;
+      }
+      /* One header treatment for every tab: the same tint. */
+      .envelope-content thead th {
+        background: var(--table-header-background, var(--background, #fff));
       }
       .envelope-table {
         width: auto;
@@ -94,9 +110,9 @@
       .envelope-value {
         width: 7.5rem;
       }
-      /* Keep the month links and tabs reachable while the table scrolls. The
-         nav only sticks on the ledger grid; on the reports it scrolls away,
-         since there is no scroll box to stay above. */
+      /* Keep the month links and tabs reachable while the content scrolls: the
+         nav never scrolls away, on any tab. It sits above the shared scroll box
+         rather than inside it, so the tabs are pinned on every tab alike. */
       .envelope-nav {
         display: flex;
         align-items: center;
@@ -105,12 +121,11 @@
            so the tabs only drop to a second line when the window is too narrow
            to fit them even with the strip clipped away. */
         flex-wrap: wrap;
+        flex: 0 0 auto;
         margin: 0;
         padding: 0.25rem 0;
         background: var(--background, #fff);
         border-bottom: 1px solid rgba(128, 128, 128, 0.5);
-      }
-      .envelope-report:not(:has(.envelope-reports)):not(:has(.envelope-budget)):not(:has(.envelope-history)) .envelope-nav {
         position: sticky;
         top: 0;
         z-index: 5;
@@ -738,7 +753,6 @@
         font-weight: 600;
       }
       .envelope-reports-strip {
-        overflow-x: auto;
         padding-bottom: 0.5rem;
         /* The widths every report column shares: the longest name and the
            longest amount the rows hold. They are set on the container so all the
@@ -760,11 +774,13 @@
       .envelope-reports-row + .envelope-reports-row {
         margin-top: 1rem;
       }
-      /* Keep each row's title in view while its months scroll past. */
+      /* Keep each row's title in view while its months scroll past, and pin it
+         under the tab strip as the sections scroll up. */
       .envelope-reports-row h3 {
         position: sticky;
+        top: 0;
         left: 0;
-        z-index: 1;
+        z-index: 2;
         width: max-content;
         margin: 0.5rem 0 0.35rem;
         padding-right: 0.5rem;
@@ -812,8 +828,6 @@
         display: flex;
         flex-direction: column;
         gap: 0.15rem;
-        max-height: 40vh;
-        overflow: auto;
         margin: 0.25rem 0 0.75rem;
         padding: 0;
         list-style: none;
@@ -844,9 +858,6 @@
       }
       /* The Budget tab: one row per open envelope, editable monthly amounts, a
          history fill, and an affordability footer. */
-      .envelope-budget {
-        overflow-x: auto;
-      }
       .envelope-budget-pick {
         display: flex;
         flex-wrap: wrap;
@@ -867,6 +878,13 @@
         padding: 0.25rem 0.6rem;
         border-bottom: 1px solid rgba(128, 128, 128, 0.35);
         white-space: nowrap;
+      }
+      /* The header row stays under the tab strip while the table scrolls. */
+      .envelope-budget-table thead th {
+        position: sticky;
+        top: 0;
+        z-index: 4;
+        background: var(--table-header-background, var(--background, #fff));
       }
       .envelope-budget-table th.num,
       .envelope-budget-table td.num {
@@ -985,6 +1003,11 @@
         gap: 0.6rem;
         align-items: baseline;
         margin: 0 0 0.25rem;
+        /* Pin the month under the tab strip as its table scrolls past. */
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        background: var(--background, #fff);
       }
       .envelope-history-month h3 small {
         font-weight: 400;
@@ -1077,6 +1100,7 @@
       </span>
     </div>
 
+    <div class="envelope-content">
     {% if budget %}
       <div class="envelope-budget">
         <form class="envelope-budget-pick" method="get">
@@ -1336,7 +1360,7 @@
       </div>
     {% endif %}
 
-    <div class="envelope-table-scroll">
+    <div>
       <table class="table envelope-table">
         <colgroup>
           <col class="envelope-leader">
@@ -1444,5 +1468,6 @@
       </table>
     </div>
     {% endif %}
+    </div>
   </div>
 {% endif %}
