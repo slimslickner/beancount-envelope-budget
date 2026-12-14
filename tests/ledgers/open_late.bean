@@ -17,12 +17,14 @@ option "operating_currency" "USD"
 
 2024-01-01 custom "envelope" "start"
 2024-01-01 custom "envelope" "open" "Groceries"
+  monthly: 300.00
 
 2024-01-05 * "Groceries"
   Expenses:Groceries          120.00 USD
   Assets:Checking            -120.00 USD
 
 2024-07-01 custom "envelope" "open" "Late"
+  monthly: 200.00
 2024-07-10 custom "envelope" "allocate" "Late" 200.00 USD
 
 2024-07-15 * "Late spend"

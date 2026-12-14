@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from beancount import loader
+from beancount.core import data
 
 from beancount_envelope_budget.core import (
     BudgetResult,
@@ -47,10 +48,23 @@ def _codes(result: BudgetResult) -> list[str]:
     return [diagnostic.code for diagnostic in result.diagnostics]
 
 
+def _assert_clean(result: BudgetResult) -> None:
+    """Assert a ledger has no diagnostics beyond the advisory plan warning.
+
+    Many fixtures are minimal and deliberately leave an envelope unplanned, so
+    the require-plans warning (:data:`W004`) is expected; anything else is not.
+    The warning itself is covered by :func:`test_planless_envelope_warns`.
+
+    Args:
+        result: The computed result.
+    """
+    assert [code for code in _codes(result) if code != "W004"] == []
+
+
 def test_basic(load_budget) -> None:
     """The worked example: Groceries 380, pool 3500, invariant holds."""
     result = load_budget("basic.bean")
-    assert result.diagnostics == ()
+    _assert_clean(result)
     assert _envelope(result, "Groceries").closing == D("380")
     assert result.pool[-1].closing == D("3500")
     assert result.cash[-1].balance == D("3880")
@@ -59,7 +73,7 @@ def test_basic(load_budget) -> None:
 def test_credit_card(load_budget) -> None:
     """A card purchase hits its envelope; the payment changes nothing."""
     result = load_budget("credit_card.bean")
-    assert result.diagnostics == ()
+    _assert_clean(result)
     assert _envelope(result, "Groceries").closing == D("420")
     assert result.pool[-1].closing == D("500")
     assert result.cash[-1].balance == D("920")
@@ -107,7 +121,7 @@ option "operating_currency" "USD"
 """
     entries, _errors, options = loader.load_string(ledger)
     result = compute(entries, options)
-    assert result.diagnostics == ()
+    _assert_clean(result)
     assert _envelope(result, "Groceries").closing == D("0")
     assert result.pool[-1].closing == D("900")
 
@@ -135,7 +149,7 @@ option "operating_currency" "USD"
 """
     entries, _errors, options = loader.load_string(ledger)
     result = compute(entries, options)
-    assert _codes(result) == ["E003"]
+    assert _codes(result) == ["E003", "W004"]
     assert _envelope(result, "Late").closing == D("-30")
     # The pre-open money is redirected to the pool, not dropped or backdated.
     assert result.pool[-1].closing == D("980")
@@ -144,14 +158,14 @@ option "operating_currency" "USD"
 def test_open_mid_budget_is_clean(load_budget) -> None:
     """An envelope opened and first used mid-budget produces no diagnostics."""
     result = load_budget("open_late.bean")
-    assert result.diagnostics == ()
+    _assert_clean(result)
     assert _envelope(result, "Late").closing == D("150")
 
 
 def test_payroll(load_budget) -> None:
     """A payroll deduction with a pool override charges the pool."""
     result = load_budget("payroll.bean")
-    assert result.diagnostics == ()
+    _assert_clean(result)
     assert _envelope(result, "Retirement").closing == D("0")
     assert result.pool[-1].closing == D("3500")
 
@@ -167,7 +181,7 @@ def test_retirement_transfer(load_budget) -> None:
 def test_brokerage(load_budget) -> None:
     """A security is off-budget but enveloped, valued at its cost or price."""
     result = load_budget("brokerage.bean")
-    assert result.diagnostics == ()
+    _assert_clean(result)
     # The buys (at cost and at price) lower the goal; the sale refunds the cost.
     assert _envelope(result, "Taxable Investments").closing == D("1580")
     # The realized gain of 100 falls to the pool.
@@ -353,7 +367,7 @@ def test_invariant_holds(load_budget) -> None:
 def test_tolerated_residual_is_absorbed(load_budget) -> None:
     """A residual within Beancount's tolerance is folded into the pool."""
     result = load_budget("rounding_residual.bean")
-    assert result.diagnostics == ()
+    _assert_clean(result)
     for pool_row, cash_row in zip(result.pool, result.cash, strict=True):
         total = pool_row.closing + sum(
             (report.closing_at(pool_row.month) for report in result.envelopes), D(0)
@@ -364,7 +378,7 @@ def test_tolerated_residual_is_absorbed(load_budget) -> None:
 def test_rounding_plug_reconciles(load_budget) -> None:
     """Booking the residual to Equity:Rounding-Errors keeps it clean."""
     result = load_budget("rounding_plugged.bean")
-    assert result.diagnostics == ()
+    _assert_clean(result)
 
 
 def test_investment_amounts_use_the_display_precision(load_budget) -> None:
@@ -376,7 +390,7 @@ def test_investment_amounts_use_the_display_precision(load_budget) -> None:
     assert taxable.closing_at(date(2026, 5, 31)) == D("0")
     assert taxable.closing_at(date(2026, 6, 30)) == D("0")
     assert result.pool[-1].closing == D("5000")
-    assert result.diagnostics == ()
+    _assert_clean(result)
 
 
 def test_material_residual_fails_the_invariant() -> None:
@@ -691,10 +705,101 @@ option "operating_currency" "USD"
 """
     entries, _errors, options = loader.load_string(ledger)
     result = compute(entries, options)
-    assert result.diagnostics == ()
+    _assert_clean(result)
     row = result.cash[-1]
     assert dict(row.accounts) == {
         "Assets:Checking": D("1000"),
         "Liabilities:Card": D("-80"),
     }
     assert row.balance == D("920")
+
+
+# --- The require-plans warning (W004) ----------------------------------------
+
+_PLANLESS_LEDGER = """\
+option "operating_currency" "USD"
+2020-01-01 open Assets:Checking USD
+  on-budget: TRUE
+2020-01-01 open Expenses:Fun USD
+  envelope: "Fun"
+2020-01-01 open Equity:Opening-Balances USD
+2023-12-31 * "Opening"
+  Assets:Checking            1000.00 USD
+  Equity:Opening-Balances   -1000.00 USD
+2024-01-01 custom "envelope" "start"
+2024-01-01 custom "envelope" "open" "Fun"
+"""
+
+
+def _compute_ledger(
+    source: str,
+    *,
+    today: date | None = None,
+    require_plans: bool | None = None,
+) -> BudgetResult:
+    """Load a ledger string and compute its budget.
+
+    Args:
+        source: The ledger source.
+        today: The date to judge plans against.
+        require_plans: Whether to warn about a planless envelope.
+
+    Returns:
+        The computed :class:`BudgetResult`.
+    """
+    entries, _errors, options = loader.load_string(source)
+    return compute(entries, options, today=today, require_plans=require_plans)
+
+
+def test_planless_envelope_warns() -> None:
+    """An open envelope with no plan is W004, attached to its open directive."""
+    result = _compute_ledger(_PLANLESS_LEDGER)
+    warnings = [d for d in result.diagnostics if d.code == "W004"]
+    assert [d.message for d in warnings] == [
+        "Envelope Fun is open but has no active plan."
+    ]
+    # The warning links back to the envelope's open directive.
+    assert warnings[0].source is not None
+    entry = warnings[0].entry
+    assert isinstance(entry, data.Custom)
+    assert entry.values[1].value == "Fun"
+
+
+def test_future_plan_does_not_count_as_active() -> None:
+    """A plan dated after today leaves the envelope unplanned and warns."""
+    ledger = (
+        _PLANLESS_LEDGER
+        + '2024-06-01 custom "envelope" "plan" "Fun"\n  monthly: 100.00\n'
+    )
+    before = _compute_ledger(ledger, today=date(2024, 5, 15))
+    assert _codes(before) == ["W004"]
+    after = _compute_ledger(ledger, today=date(2024, 7, 1))
+    assert _codes(after) == []
+
+
+def test_closed_envelope_is_never_flagged() -> None:
+    """A closed envelope is not warned about even with no plan."""
+    ledger = _PLANLESS_LEDGER + '2024-02-01 custom "envelope" "close" "Fun"\n'
+    assert "W004" not in _codes(_compute_ledger(ledger))
+
+
+def test_envelope_not_yet_open_is_not_flagged() -> None:
+    """An envelope that opens after the reference date is not warned about yet."""
+    ledger = _PLANLESS_LEDGER + '2024-03-01 custom "envelope" "open" "Later"\n'
+    messages = {
+        d.message
+        for d in _compute_ledger(ledger, today=date(2024, 2, 1)).diagnostics
+        if d.code == "W004"
+    }
+    assert messages == {"Envelope Fun is open but has no active plan."}
+
+
+def test_require_plans_false_suppresses_the_warning() -> None:
+    """W004 is silenced by the keyword and by the ledger's plugin config."""
+    assert "W004" not in _codes(_compute_ledger(_PLANLESS_LEDGER, require_plans=False))
+    configured = _PLANLESS_LEDGER.replace(
+        'option "operating_currency" "USD"',
+        'option "operating_currency" "USD"\n'
+        'plugin "beancount_envelope_budget.plugin" "require-plans=false"',
+    )
+    assert "W004" not in _codes(_compute_ledger(configured))

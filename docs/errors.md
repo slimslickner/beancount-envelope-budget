@@ -17,6 +17,7 @@
 | `W001` | warning | The pool closes {month} negative at {balance} (it opened the month at {opening}). |
 | `W002` | warning | {kind} for {name} is dated before the start directive and is ignored. |
 | `W003` | warning | There is no start directive, so envelope budgeting does nothing. |
+| `W004` | warning | Envelope {name} is open but has no active plan. |
 
 
 ## E001
@@ -108,3 +109,10 @@ Allocations and `open` directives dated before the `start` directive are ignored
 **Warning:** There is no start directive, so envelope budgeting does nothing.
 
 Add `custom "envelope" "start"` dated when you want tracking to begin.
+
+
+## W004
+
+**Warning:** Envelope {name} is open but has no active plan.
+
+Every open envelope is expected to have a plan — a `monthly` amount, a `goal` with a `by` date, or a `monthly` with an `up-to` ceiling — so this one is never funded. Add a plan to its `open` or a later `plan` directive, or silence the check with `plugin "beancount_envelope_budget.plugin" "require-plans=false"`.

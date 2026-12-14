@@ -459,8 +459,9 @@ def test_check_json_reports_counts(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["check", _ledger("basic.bean"), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["error_count"] == 0
-    assert payload["warning_count"] == 0
-    assert payload["diagnostics"] == []
+    # basic.bean leaves Groceries unplanned, so the advisory W004 fires.
+    assert payload["warning_count"] == 1
+    assert [item["code"] for item in payload["diagnostics"]] == ["W004"]
     assert payload["beancount"] == []
 
 

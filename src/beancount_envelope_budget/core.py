@@ -16,7 +16,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,13 +44,16 @@ __all__ = [
     "MonthRow",
     "Plan",
     "PlanChange",
+    "PluginConfig",
     "Source",
     "compute",
     "entry_hash",
     "existing_allocations",
     "format_amount",
     "iter_months",
+    "month_end",
     "month_of",
+    "parse_plugin_config",
     "row_for",
     "row_index",
 ]
@@ -67,6 +70,8 @@ _INCOME_OR_EQUITY = frozenset({_ROOT_INCOME, _ROOT_EQUITY})
 _CASH_ROOTS = frozenset({"Assets", "Liabilities"})
 _MONTHS_PER_YEAR = 12
 _ALLOCATE_ARGS = 3
+#: The ``(module, config)`` pair shape of a Beancount ``options["plugin"]`` entry.
+_PLUGIN_ENTRY_ARGS = 2
 
 #: The shape of an average-of-N-months monthly amount, e.g. ``"avg3"``.
 _AVG_PATTERN = re.compile(r"^avg(\d+)$")
@@ -304,6 +309,42 @@ class Envelope:
                 up_to=change.up_to if change.up_to is not None else plan.up_to,
             )
         return plan
+
+    def has_plan(self, on: date) -> bool:
+        """Return whether the envelope has a plan in force on a date.
+
+        A plan is any of the forms the ledger funds: a ``monthly`` amount
+        (with an optional ``up-to`` ceiling) or a savings ``goal`` with a
+        ``by`` date. An envelope whose plan was cleared by ``unplan`` before
+        ``on``, or whose only plan is dated after ``on``, has none.
+
+        Args:
+            on: The date to evaluate.
+
+        Returns:
+            ``True`` when the effective plan sets a funding parameter.
+
+        Examples:
+            >>> from decimal import Decimal
+            >>> envelope = Envelope(
+            ...     name="Groceries",
+            ...     opened=date(2024, 1, 1),
+            ...     closed=None,
+            ...     plan=Plan(monthly=Decimal("100")),
+            ...     plans=(),
+            ... )
+            >>> envelope.has_plan(date(2024, 1, 1))
+            True
+            >>> Envelope(
+            ...     name="X", opened=date(2024, 1, 1), closed=None,
+            ...     plan=Plan(), plans=(),
+            ... ).has_plan(date(2024, 1, 1))
+            False
+        """
+        plan = self.effective(on)
+        return (
+            plan.monthly is not None or plan.goal is not None or plan.up_to is not None
+        )
 
     def funding_target(self, on: date) -> Decimal | None:
         """Return the on-track contribution target for a goal envelope.
@@ -739,6 +780,7 @@ class _Draft:
     note: str | None = None
     source_hash: str = ""
     close_hash: str = ""
+    entry: Directive | None = None
 
     def freeze(self) -> Envelope:
         """Return the immutable envelope.
@@ -919,6 +961,30 @@ def month_of(value: date) -> date:
         datetime.date(2024, 2, 1)
     """
     return value.replace(day=1)
+
+
+def month_end(value: date) -> date:
+    """Return the last calendar day of the month containing a date.
+
+    Args:
+        value: Any date.
+
+    Returns:
+        The last day of that month.
+
+    Examples:
+        >>> month_end(date(2024, 2, 15))
+        datetime.date(2024, 2, 29)
+        >>> month_end(date(2024, 12, 1))
+        datetime.date(2024, 12, 31)
+    """
+    first = month_of(value)
+    nxt = (
+        date(first.year + 1, 1, 1)
+        if first.month == _MONTHS_PER_YEAR
+        else date(first.year, first.month + 1, 1)
+    )
+    return nxt - timedelta(days=1)
 
 
 def existing_allocations(
@@ -1607,6 +1673,7 @@ def _handle_open(
         parent=parent,
         note=note,
         source_hash=compare.hash_entry(raw.entry),
+        entry=raw.entry,
     )
     order.append(name)
 
@@ -1732,6 +1799,9 @@ def _process_declarations(
     start: date,
     operating_currency: str,
     diagnostics: list[Diagnostic],
+    *,
+    reference: date,
+    require_plans: bool,
 ) -> _Declarations:
     """Process every envelope directive on or after the start date.
 
@@ -1740,6 +1810,10 @@ def _process_declarations(
         start: The start date.
         operating_currency: The single operating currency.
         diagnostics: The list to append diagnostics to.
+        reference: The date to judge an envelope's plan against, for
+            :data:`W004`.
+        require_plans: Whether to emit :data:`W004` for an open envelope with no
+            active plan.
 
     Returns:
         The declared envelopes and the allocation events.
@@ -1774,10 +1848,41 @@ def _process_declarations(
             diagnostics.append(
                 _diag("E008", entry=raw.entry, detail=f"unknown verb {raw.verb!r}")
             )
+    if require_plans:
+        _report_planless(drafts, order, reference, diagnostics)
     return _Declarations(
         envelopes=tuple(drafts[name].freeze() for name in order),
         allocate=tuple(allocate),
     )
+
+
+def _report_planless(
+    drafts: dict[str, _Draft],
+    order: list[str],
+    reference: date,
+    diagnostics: list[Diagnostic],
+) -> None:
+    """Warn about each open envelope whose plan sets nothing as of a date.
+
+    The warning attaches to the envelope's ``open`` directive so the report can
+    link to it. Envelopes not yet open at ``reference``, and closed envelopes,
+    are never reported. The check reads the effective plan at ``reference``, so a
+    plan cleared by ``unplan`` or dated after ``reference`` counts as no plan,
+    while an earlier plan that a later directive left untouched does.
+
+    Args:
+        drafts: The in-progress envelopes, keyed by name.
+        order: The declaration order.
+        reference: The date to judge the plan against.
+        diagnostics: The list to append diagnostics to.
+    """
+    for name in order:
+        draft = drafts[name]
+        if draft.opened > reference or draft.closed is not None:
+            continue
+        if draft.freeze().has_plan(reference):
+            continue
+        diagnostics.append(_diag("W004", entry=draft.entry, name=name))
 
 
 def _check_currency(
@@ -2544,22 +2649,116 @@ def _rows(
 # --- Entry point ---------------------------------------------------------------
 
 
+#: The module name the ledger's ``plugin`` directive names.
+_PLUGIN_MODULE = "beancount_envelope_budget.plugin"
+
+
+@dataclass(frozen=True, slots=True)
+class PluginConfig:
+    """The plugin's options, parsed from its config string.
+
+    A ledger configures the plugin with a comma-separated list, e.g.
+    ``plugin "beancount_envelope_budget.plugin" "resolved, require-plans=false"``.
+
+    Attributes:
+        resolved: Whether to annotate postings with the ``envelope-resolved``
+            metadata (the ``resolved`` option).
+        require_plans: Whether to warn (:data:`W004`) about an open envelope
+            with no active plan (the ``require-plans`` option, default ``True``).
+    """
+
+    resolved: bool = False
+    require_plans: bool = True
+
+
+def parse_plugin_config(config: str | None) -> PluginConfig:
+    """Parse the plugin's config string into its options.
+
+    Options are comma-separated and case-insensitive. A bare ``resolved``
+    enables the annotation; ``require-plans=true`` or ``require-plans=false``
+    sets the warning. Unknown options and malformed values are ignored, so a
+    typo cannot silently disable a check that is on by default.
+
+    Args:
+        config: The config string, such as ``"resolved, require-plans=false"``,
+            or ``None``.
+
+    Returns:
+        The parsed :class:`PluginConfig`.
+
+    Examples:
+        >>> parse_plugin_config("resolved, require-plans=false")
+        PluginConfig(resolved=True, require_plans=False)
+        >>> parse_plugin_config(None)
+        PluginConfig(resolved=False, require_plans=True)
+        >>> parse_plugin_config("resolved, require-plans=maybe")
+        PluginConfig(resolved=True, require_plans=True)
+    """
+    resolved = False
+    require_plans = True
+    if isinstance(config, str):
+        for token in config.split(","):
+            option = token.strip().lower()
+            if option == "resolved":
+                resolved = True
+            elif option.startswith("require-plans"):
+                _, _, value = option.partition("=")
+                if value.strip() in {"true", "false"}:
+                    require_plans = value.strip() == "true"
+    return PluginConfig(resolved=resolved, require_plans=require_plans)
+
+
+def _plugin_config(options: Mapping[str, object]) -> PluginConfig:
+    """Read the plugin's own config out of a Beancount options map.
+
+    Beancount records every ``plugin`` directive in ``options["plugin"]`` as
+    ``(module, config)`` pairs, so the ledger's plugin line is the single source
+    of truth for the plugin's options. The CLI and the Fava report read it here
+    rather than being handed the config separately.
+
+    Args:
+        options: The Beancount options map.
+
+    Returns:
+        The parsed config, or the defaults when the ledger does not name the
+        plugin.
+    """
+    plugins = options.get("plugin")
+    if isinstance(plugins, list | tuple):
+        for entry in plugins:
+            if not isinstance(entry, tuple) or len(entry) != _PLUGIN_ENTRY_ARGS:
+                continue
+            module, config = entry
+            if module == _PLUGIN_MODULE:
+                return parse_plugin_config(config if isinstance(config, str) else None)
+    return PluginConfig()
+
+
 def compute(
     entries: Sequence[Directive],
     options: Mapping[str, object],
     *,
     collect_resolved: bool = False,
     collect_activity: bool = False,
+    today: date | None = None,
+    require_plans: bool | None = None,
 ) -> BudgetResult:
     """Compute envelope balances, the pool and the cash balance.
 
     Args:
         entries: The ledger entries.
-        options: The Beancount options map, used for ``operating_currency``.
+        options: The Beancount options map, used for ``operating_currency`` and
+            the plugin's own config.
         collect_resolved: Whether to record each non-cash posting's resolved
             envelope in :attr:`BudgetResult.resolved`.
         collect_activity: Whether to record per-posting activity detail in
             :attr:`BudgetResult.activity`.
+        today: The date to judge plans against, so an envelope whose only plan
+            starts in the future is reported as unplanned. ``None`` judges at
+            the ledger's last month, which keeps direct calls deterministic.
+        require_plans: Whether to emit :data:`W004` for an open envelope with no
+            active plan. ``None`` reads the ``require-plans`` option from
+            ``options`` (default ``True``).
 
     Returns:
         The :class:`BudgetResult`, including every diagnostic. The activity and
@@ -2573,6 +2772,8 @@ def compute(
     """
     diagnostics: list[Diagnostic] = []
     entries = list(entries)
+    if require_plans is None:
+        require_plans = _plugin_config(options).require_plans
     operating_currency = _operating_currency(options, diagnostics)
     accounts = _scan_accounts(entries, diagnostics)
     start = _start_date(entries, diagnostics)
@@ -2588,8 +2789,16 @@ def compute(
             diagnostics=tuple(_sorted(diagnostics)),
         )
 
+    reference = today if today is not None else month_end(max(e.date for e in entries))
     raw = _custom_directives(entries, diagnostics)
-    declarations = _process_declarations(raw, start, operating_currency, diagnostics)
+    declarations = _process_declarations(
+        raw,
+        start,
+        operating_currency,
+        diagnostics,
+        reference=reference,
+        require_plans=require_plans,
+    )
     valuation = _Valuation(operating_currency, options)
     effects = _process_transactions(
         entries,

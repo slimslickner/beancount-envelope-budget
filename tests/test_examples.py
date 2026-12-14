@@ -21,7 +21,9 @@ def _result() -> BudgetResult:
     entries, errors, options = loader.load_file(_EXAMPLE)
     assert not errors, [error.message for error in errors]
     result = compute(entries, options)
-    assert result.diagnostics == ()
+    # Groceries and Gifts are deliberately unplanned, so the require-plans
+    # warning (:data:`W004`) is expected; any other diagnostic is not.
+    assert [d.code for d in result.diagnostics if d.code != "W004"] == []
     return result
 
 
@@ -34,7 +36,7 @@ def _view(name: str):
 
 
 def test_household_example() -> None:
-    """The example loads cleanly, computes without diagnostics and balances."""
+    """The example loads cleanly, computes without errors and balances."""
     result = _result()
     for pool_row, cash_row in zip(result.pool, result.cash, strict=True):
         total = pool_row.closing + sum(

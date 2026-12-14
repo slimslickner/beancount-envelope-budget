@@ -3917,6 +3917,8 @@ class BudgetEditorRow:
             month's end, or ``None`` when the plan sets no ``monthly``.
         up_to: The ``up-to`` ceiling in force, or ``None``.
         is_goal: Whether the envelope is a goal (read-only in the editor).
+        has_plan: Whether the envelope has any active plan — a ``monthly``, a
+            ``goal`` or an ``up-to`` — shared with the :data:`W004` check.
         goal_contribution: A goal's on-track monthly contribution, else zero.
         avg_short: The average spend over :data:`BUDGET_SHORT_WINDOW` completed
             months, or ``None`` with no history.
@@ -3937,6 +3939,7 @@ class BudgetEditorRow:
     current_monthly: Decimal | None
     up_to: Decimal | None
     is_goal: bool
+    has_plan: bool
     goal_contribution: Decimal
     avg_short: Decimal | None
     avg_long: Decimal | None
@@ -4143,6 +4146,7 @@ def _budget_row(
         current_monthly=current,
         up_to=plan.up_to,
         is_goal=is_goal,
+        has_plan=envelope.has_plan(at),
         goal_contribution=(
             goal_monthly_contribution(envelope, at) if is_goal else Decimal(0)
         ),
@@ -4269,11 +4273,7 @@ def _budget_footing(
     planned = sum((row.current_monthly or Decimal(0) for row in rows), Decimal(0))
     planned += sum((row.goal_contribution for row in rows), Decimal(0))
     unplanned = sum(
-        (
-            row.avg_long or Decimal(0)
-            for row in rows
-            if not row.is_goal and row.current_monthly is None
-        ),
+        (row.avg_long or Decimal(0) for row in rows if not row.has_plan),
         Decimal(0),
     )
     pool_rows = [_maybe_row(result.pool, month) for month in months]
