@@ -22,6 +22,8 @@ export default {
     track_scroll();
     scroll_to_window();
     watch_month_strip();
+    measure_sticky_heights();
+    watch_sticky_heights();
     setup_collapse();
     setup_popovers();
     setup_budget();
@@ -72,7 +74,7 @@ function store_key() {
 
 /** Restore the scroll box, then keep its position saved as it scrolls. */
 function track_scroll() {
-  const box = document.querySelector(".envelope-table-scroll");
+  const box = document.querySelector(".envelope-content");
   if (!box) {
     return;
   }
@@ -237,6 +239,56 @@ function watch_month_strip() {
     scroll_to_window();
   });
   month_strip_observer.observe(strip);
+}
+
+// The observer that re-measures the grid's sticky rows as their height changes.
+let sticky_heights_observer = null;
+
+/**
+ * Pin the grid's sticky rows to the measured header height.
+ *
+ * The second header row and the parent headings stick below the first at a
+ * fixed offset. The first row's real height depends on its content — the month
+ * label, the status ring, the actions label, its border — so a hard-coded
+ * offset is a pixel or so out and the rows show through the seam. Measure the
+ * real heights and write them back as custom properties the sticky offsets
+ * read (kept apart from the row height itself, so this cannot feed back into
+ * the layout and loop).
+ */
+function measure_sticky_heights() {
+  const report = document.querySelector(".envelope-report");
+  const table = document.querySelector(".envelope-table");
+  if (!(report instanceof HTMLElement) || !(table instanceof HTMLElement)) {
+    return;
+  }
+  const rows = table.querySelectorAll("thead tr");
+  const first = rows[0];
+  if (!(first instanceof HTMLElement)) {
+    return;
+  }
+  const first_height = first.getBoundingClientRect().height;
+  report.style.setProperty("--envelope-header-first-height", `${first_height}px`);
+  const second = rows[1];
+  if (second instanceof HTMLElement) {
+    const total = first_height + second.getBoundingClientRect().height;
+    report.style.setProperty("--envelope-header-height", `${total}px`);
+  }
+}
+
+/** Re-measure the sticky row heights whenever the table's size changes. */
+function watch_sticky_heights() {
+  const table = document.querySelector(".envelope-table");
+  if (sticky_heights_observer) {
+    sticky_heights_observer.disconnect();
+    sticky_heights_observer = null;
+  }
+  if (!(table instanceof HTMLElement)) {
+    return;
+  }
+  sticky_heights_observer = new ResizeObserver(() => {
+    measure_sticky_heights();
+  });
+  sticky_heights_observer.observe(table);
 }
 
 // How much space to keep between a popover and the viewport edge, and between a
