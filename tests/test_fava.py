@@ -1453,6 +1453,22 @@ def test_js_module_centres_and_refits_the_month_strip() -> None:
     assert "new ResizeObserver(" in source
 
 
+def test_js_module_measures_sticky_headers() -> None:
+    """The module sizes the grid's sticky offsets from the measured header.
+
+    A hard-coded row height is a pixel off (the month cell carries a ring, an
+    actions label and a border), so the pinned rows show a seam. The module
+    measures the real header heights and writes them back as custom properties.
+    """
+    source = (Path(fava_ext.__file__).parent / "Envelopes.js").read_text()
+    hook = source.split("onExtensionPageLoad(ctx)")[1]
+    assert "measure_sticky_heights();" in hook
+    assert "watch_sticky_heights();" in hook
+    assert "function measure_sticky_heights(" in source
+    assert "--envelope-header-first-height" in source
+    assert "--envelope-header-height" in source
+
+
 def test_template_clips_the_month_strip() -> None:
     """The strip clips to the nav's spare width, so the month count adapts."""
     html = _render(_extension("basic.bean"), {"month": "2024-01", "months": "3"})

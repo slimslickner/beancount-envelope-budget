@@ -62,6 +62,12 @@
       .envelope-report {
         --envelope-total-row-height: 1.9rem;
         --envelope-header-row-height: 2rem;
+        /* The second header row and the parent headings stick below the first at
+           these offsets; the JS refines them to the measured heights so the
+           pinned rows line up exactly. Kept apart from the row height itself so
+           measuring can never feed back into the layout. */
+        --envelope-header-first-height: var(--envelope-header-row-height);
+        --envelope-header-height: calc(2 * var(--envelope-header-row-height));
         /* A column: the nav sits above a single scroll box, so the tabs stay
            put while the content scrolls in the window rather than the page.
            Capped to the window Fava allots, so the page never scrolls and the
@@ -200,12 +206,13 @@
           var(--table-header-background, rgba(128, 128, 128, 0.15))
         );
       }
-      /* The month row sticks at the top; the metric row sticks beneath it. */
+      /* The month row sticks at the top; the metric row sticks beneath it, at
+         the first row's measured height. */
       .envelope-table thead tr {
         height: var(--envelope-header-row-height);
       }
       .envelope-table thead tr:last-child th {
-        top: var(--envelope-header-row-height);
+        top: var(--envelope-header-first-height);
       }
       /* The envelope name column stays put during horizontal scroll. In the
          header only the rowspan corner is the name column; the metric row's
@@ -278,7 +285,7 @@
          (z-index 1) so it is not covered by the children scrolling past. */
       .envelope-table tbody.envelope-group-body > tr.envelope-group > * {
         position: sticky;
-        top: calc(2 * var(--envelope-header-row-height));
+        top: var(--envelope-header-height);
         z-index: 2;
         background: var(--background, #fff);
       }
@@ -886,7 +893,11 @@
         font: inherit;
       }
       .envelope-budget-table {
-        border-collapse: collapse;
+        /* Separate, like the grid: a sticky header cell must paint its own
+           opaque background and border, or rows show through the collapsed
+           border region. */
+        border-collapse: separate;
+        border-spacing: 0;
         width: auto;
       }
       .envelope-budget-table th,
@@ -1035,7 +1046,9 @@
         opacity: 0.8;
       }
       .envelope-history-table {
-        border-collapse: collapse;
+        /* Separate, so a pinned header/edge paints over the rows cleanly. */
+        border-collapse: separate;
+        border-spacing: 0;
         width: auto;
       }
       .envelope-history-table th,
