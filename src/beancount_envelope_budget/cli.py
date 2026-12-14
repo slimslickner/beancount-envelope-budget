@@ -169,6 +169,7 @@ def _load(
             options,
             collect_resolved=collect_resolved,
             collect_activity=collect_activity,
+            today=date.today(),  # noqa: DTZ011 - local today is intended
         )
     return _Loaded(path, entries, result, beancount_errors)
 

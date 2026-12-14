@@ -24,11 +24,15 @@ def test_sample_is_current() -> None:
 
 
 def test_sample_loads_clean() -> None:
-    """The sample has no Beancount errors and no budget diagnostics."""
+    """The sample has no Beancount errors and no unexpected budget diagnostics.
+
+    Several envelopes are deliberately unplanned to show that feature, so the
+    require-plans warning (:data:`W004`) is expected.
+    """
     entries, errors, options = loader.load_file(DEFAULT_OUT)
     assert not errors, [error.message for error in errors]
     result = compute(entries, options)
-    assert result.diagnostics == ()
+    assert [d.code for d in result.diagnostics if d.code != "W004"] == []
 
 
 def test_sample_declares_a_write_target() -> None:

@@ -544,6 +544,18 @@ DIAGNOSTIC_CODES: tuple[DiagnosticCode, ...] = (
             'Add `custom "envelope" "start"` dated when you want tracking to begin.'
         ),
     ),
+    DiagnosticCode(
+        code="W004",
+        severity=Severity.WARNING,
+        summary="Envelope {name} is open but has no active plan.",
+        explanation=(
+            "Every open envelope is expected to have a plan — a `monthly` "
+            "amount, a `goal` with a `by` date, or a `monthly` with an `up-to` "
+            "ceiling — so this one is never funded. Add a plan to its `open` or "
+            "a later `plan` directive, or silence the check with "
+            '`plugin "beancount_envelope_budget.plugin" "require-plans=false"`.'
+        ),
+    ),
 )
 
 _DIAGNOSTICS_BY_CODE: dict[str, DiagnosticCode] = {
