@@ -935,7 +935,7 @@ def test_template_freezes_header_and_footer() -> None:
     html = _render(_extension("basic.bean"), {"month": "2024-01", "months": "1"})
     assert "position: sticky" in html
     assert "border-collapse: separate" in html
-    assert "max-height: min(80vh, calc(100vh - 8rem))" in html
+    assert "max-height: min(85vh, calc(100vh - 6rem))" in html
     assert "bottom: var(--envelope-total-row-height)" in html
 
 

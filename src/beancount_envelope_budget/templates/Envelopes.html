@@ -63,27 +63,35 @@
         --envelope-total-row-height: 1.9rem;
         --envelope-header-row-height: 2rem;
         /* A column: the nav sits above a single scroll box, so the tabs stay
-           put while the content scrolls in the window rather than the page. */
+           put while the content scrolls in the window rather than the page.
+           Capped to the window Fava allots, so the page never scrolls and the
+           content cannot slide up under the pinned nav. */
         display: flex;
         flex-direction: column;
+        max-height: min(85vh, calc(100vh - 6rem));
+        overflow: hidden;
       }
-      /* The one scroll box every tab shares. It is sized to the window, so the
-         nav and Fava's own chrome stay put while the content scrolls inside
-         it, vertically or horizontally. */
+      /* The one scroll box every tab shares. It fills the space left under the
+         nav and scrolls inside it, vertically or horizontally. */
       .envelope-content {
         flex: 1 1 auto;
         min-height: 0;
         overflow: auto;
-        max-height: min(80vh, calc(100vh - 8rem));
       }
       /* One cell padding for every tab, so the tables read the same. */
       .envelope-content table th,
       .envelope-content table td {
         padding: 0.25rem 0.75rem;
       }
-      /* One header treatment for every tab: the same tint. */
+      /* One header treatment for every tab: the same tint, but laid over the
+         opaque theme background so rows scrolling under a pinned header never
+         show through it. */
       .envelope-content thead th {
-        background: var(--table-header-background, var(--background, #fff));
+        background-color: var(--background, #fff);
+        background-image: linear-gradient(
+          var(--table-header-background, rgba(128, 128, 128, 0.15)),
+          var(--table-header-background, rgba(128, 128, 128, 0.15))
+        );
       }
       .envelope-table {
         width: auto;
@@ -186,7 +194,11 @@
         top: 0;
         z-index: 4;
         text-align: right;
-        background: var(--table-header-background, var(--background, #fff));
+        background-color: var(--background, #fff);
+        background-image: linear-gradient(
+          var(--table-header-background, rgba(128, 128, 128, 0.15)),
+          var(--table-header-background, rgba(128, 128, 128, 0.15))
+        );
       }
       /* The month row sticks at the top; the metric row sticks beneath it. */
       .envelope-table thead tr {
@@ -212,7 +224,11 @@
       /* The corner cell is sticky in both axes, so it sits above the rest. */
       .envelope-table thead tr:first-child > th:first-child {
         z-index: 6;
-        background: var(--table-header-background, var(--background, #fff));
+        background-color: var(--background, #fff);
+        background-image: linear-gradient(
+          var(--table-header-background, rgba(128, 128, 128, 0.15)),
+          var(--table-header-background, rgba(128, 128, 128, 0.15))
+        );
       }
       /* The header keeps its bottom rule while it is stuck. */
       .envelope-table thead tr:last-child > *,
@@ -884,7 +900,11 @@
         position: sticky;
         top: 0;
         z-index: 4;
-        background: var(--table-header-background, var(--background, #fff));
+        background-color: var(--background, #fff);
+        background-image: linear-gradient(
+          var(--table-header-background, rgba(128, 128, 128, 0.15)),
+          var(--table-header-background, rgba(128, 128, 128, 0.15))
+        );
       }
       .envelope-budget-table th.num,
       .envelope-budget-table td.num {
