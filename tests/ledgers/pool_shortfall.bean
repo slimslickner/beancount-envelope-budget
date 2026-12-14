@@ -11,6 +11,7 @@ option "operating_currency" "USD"
 
 2024-01-01 custom "envelope" "start"
 2024-01-01 custom "envelope" "open" "Groceries"
+  monthly: 700.00
 2024-01-01 custom "envelope" "allocate" "Groceries" 500.00 USD
 2024-01-02 custom "envelope" "allocate" "Groceries" 200.00 USD
 

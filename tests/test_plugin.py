@@ -12,21 +12,25 @@ from beancount_envelope_budget.core import compute
 
 _PLUGIN = 'plugin "beancount_envelope_budget.plugin"'
 _PLUGIN_RESOLVED = 'plugin "beancount_envelope_budget.plugin" "resolved"'
+_PLUGIN_NO_PLANS = 'plugin "beancount_envelope_budget.plugin" "require-plans=false"'
 
 _LEDGERS = Path(__file__).parent / "ledgers"
 
 
-def _ledger(plugin_line: str, *, enveloped: bool) -> str:
+def _ledger(plugin_line: str, *, enveloped: bool, planless: bool = False) -> str:
     """Build a small ledger with or without an enveloped expense account.
 
     Args:
         plugin_line: The ``plugin`` directive to insert, or an empty string.
         enveloped: Whether the expense account carries an envelope.
+        planless: Whether the envelope is left without a plan, so the
+            require-plans warning (:data:`W004`) fires.
 
     Returns:
         The ledger source.
     """
     envelope_meta = '  envelope: "Groceries"' if enveloped else ""
+    plan = "" if planless else "\n  monthly: 500.00"
     return f"""option "operating_currency" "USD"
 {plugin_line}
 
@@ -41,7 +45,7 @@ def _ledger(plugin_line: str, *, enveloped: bool) -> str:
   Equity:Opening-Balances   -1000.00 USD
 
 2024-01-01 custom "envelope" "start"
-2024-01-01 custom "envelope" "open" "Groceries"
+2024-01-01 custom "envelope" "open" "Groceries"{plan}
 
 2024-01-05 * "Spend"
   Expenses:Groceries    10.00 USD
@@ -70,10 +74,22 @@ def test_plugin_clean_ledger() -> None:
     assert errors == []
 
 
+def test_plugin_warns_about_a_planless_envelope() -> None:
+    """An open envelope with no plan is W004, silenced by require-plans=false."""
+    _entries, errors, _options = loader.load_string(
+        _ledger(_PLUGIN, enveloped=True, planless=True)
+    )
+    assert any("has no active plan" in error.message for error in errors)
+    _entries, errors, _options = loader.load_string(
+        _ledger(_PLUGIN_NO_PLANS, enveloped=True, planless=True)
+    )
+    assert errors == []
+
+
 def test_plugin_accepts_security_at_cost() -> None:
     """A security bought with operating-currency cash is not a currency error."""
-    ledger = f"""option "operating_currency" "USD"
-{_PLUGIN}
+    ledger = """option "operating_currency" "USD"
+plugin "beancount_envelope_budget.plugin" "require-plans=false"
 
 2020-01-01 open Assets:Brokerage:Cash USD
   on-budget: TRUE
@@ -89,7 +105,7 @@ def test_plugin_accepts_security_at_cost() -> None:
 2026-01-01 custom "envelope" "open" "Taxable Investments"
 
 2026-01-05 * "Buy"
-  Assets:Brokerage:VTI           5 VTI {{200.00 USD}}
+  Assets:Brokerage:VTI           5 VTI {200.00 USD}
   Assets:Brokerage:Cash  -1000.00 USD
 """
     _entries, errors, _options = loader.load_string(ledger)

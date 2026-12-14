@@ -1008,6 +1008,7 @@ def _compute(ledger: FavaLedger, entries: list[Directive]) -> BudgetResult:
         entries,
         ledger.options,
         collect_activity=True,
+        today=date.today(),  # noqa: DTZ011 - local today is intended
     )
 
 

@@ -26,12 +26,18 @@ can then read with ``meta('envelope-resolved')``::
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import TYPE_CHECKING, NamedTuple
 
 from beancount.core import data
 from beancount.ops import pad as pad_ops
 
-from beancount_envelope_budget.core import BudgetResult, Diagnostic, compute
+from beancount_envelope_budget.core import (
+    BudgetResult,
+    Diagnostic,
+    compute,
+    parse_plugin_config,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -42,9 +48,6 @@ __all__ = ["__plugins__", "cached_result", "plugin"]
 
 #: The plugin functions for Beancount to run, discovered via ``__plugins__``.
 __plugins__ = ["plugin"]
-
-#: The config value that switches on ``envelope-resolved`` annotations.
-_CONFIG_RESOLVED = "resolved"
 
 #: The metadata key written when ``envelope-resolved`` is enabled.
 RESOLVED_KEY = "envelope-resolved"
@@ -109,18 +112,23 @@ def plugin(
     Args:
         entries: The ledger entries.
         options_map: The Beancount options map.
-        config: The plugin config string. ``"resolved"`` enables the
-            ``envelope-resolved`` posting metadata.
+        config: The plugin config string, such as
+            ``"resolved, require-plans=false"``. ``resolved`` enables the
+            ``envelope-resolved`` posting metadata; ``require-plans=false``
+            silences the no-active-plan warning (:data:`W004`).
 
     Returns:
         The entries, unchanged unless ``envelope-resolved`` is enabled, and the
         list of errors and warnings.
     """
-    annotate = _resolved_requested(config)
+    config_options = parse_plugin_config(config)
+    annotate = config_options.resolved
     result = compute(
         _with_padding(entries, options_map),
         options_map,
         collect_resolved=annotate,
+        today=date.today(),  # noqa: DTZ011 - local today is intended
+        require_plans=config_options.require_plans,
     )
     _store(options_map, result, collect_resolved=annotate)
     errors = [_to_error(diagnostic, options_map) for diagnostic in result.diagnostics]
@@ -223,19 +231,6 @@ def _with_padding(
     except Exception:  # noqa: BLE001 - fall back; Beancount reports the failure
         return entries
     return padded
-
-
-def _resolved_requested(config: str | None) -> bool:
-    """Report whether the config asks for ``envelope-resolved`` annotations.
-
-    Args:
-        config: The plugin config string, if any.
-
-    Returns:
-        ``True`` when the config equals ``"resolved"``, ignoring case and
-        surrounding whitespace.
-    """
-    return isinstance(config, str) and config.strip().lower() == _CONFIG_RESOLVED
 
 
 def _to_error(
