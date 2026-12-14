@@ -1,0 +1,40 @@
+option "operating_currency" "USD"
+
+2020-01-01 open Assets:Checking USD
+  on-budget: TRUE
+2020-01-01 open Equity:Opening-Balances USD
+2020-01-01 open Income:Salary USD
+2020-01-01 open Expenses:Groceries USD
+  envelope: "Groceries"
+2020-01-01 open Expenses:Rent USD
+  envelope: "Rent"
+
+2023-12-31 * "Opening balance"
+  Assets:Checking            5000.00 USD
+  Equity:Opening-Balances   -5000.00 USD
+
+2024-01-01 custom "envelope" "start"
+
+2024-01-01 custom "envelope" "open" "Groceries"
+  monthly: 400.00
+
+; Rent opens mid-month, so a plan for February must be dated on or after the 15th.
+2024-02-15 custom "envelope" "open" "Rent"
+  monthly: 2000.00
+
+2024-01-15 * "Groceries"
+  Expenses:Groceries     350.00 USD
+  Assets:Checking       -350.00 USD
+2024-02-15 * "Groceries"
+  Expenses:Groceries     380.00 USD
+  Assets:Checking       -380.00 USD
+2024-03-15 * "Groceries"
+  Expenses:Groceries     410.00 USD
+  Assets:Checking       -410.00 USD
+2024-03-20 * "Rent"
+  Expenses:Rent         2000.00 USD
+  Assets:Checking      -2000.00 USD
+
+; A later-dated plan caps any change made before it.
+2024-06-01 custom "envelope" "plan" "Groceries"
+  monthly: 450.00

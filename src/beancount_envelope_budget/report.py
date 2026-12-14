@@ -36,6 +36,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 __all__ = [
+    "BUDGET_OVER_SAVING_FACTOR",
+    "BUDGET_SHORT_WINDOW",
+    "BUDGET_WINDOW",
     "SUGGESTION_HEADERS",
     "SUGGESTION_LEGEND",
     "SUGGESTION_NOTE",
@@ -43,6 +46,10 @@ __all__ = [
     "TOP_N",
     "ActivityLine",
     "AllocationLine",
+    "BudgetEditor",
+    "BudgetEditorGroup",
+    "BudgetEditorRow",
+    "BudgetFooting",
     "BudgetView",
     "Cell",
     "EnvelopeGroup",
@@ -65,6 +72,7 @@ __all__ = [
     "Suggestions",
     "ViewIndex",
     "active_plan",
+    "build_budget",
     "build_envelope_history",
     "build_reports",
     "build_suggestions",
@@ -78,6 +86,7 @@ __all__ = [
     "funding_explanation_lines",
     "funding_top_up_line",
     "funding_verdict",
+    "goal_monthly_contribution",
     "month_cleanup",
     "month_funding",
     "month_statuses",
@@ -3272,24 +3281,29 @@ class SuggestionSummary:
         planned_total: The planned monthly allocation across every envelope
             with a plan — the reviewed envelopes' resolved monthly amounts plus
             each goal envelope's on-track monthly contribution.
+        unplanned_average: The summed average spend of open, non-goal envelopes
+            with no plan, i.e. the monthly spending the plans do not cover.
         pool_average: The average monthly net pool activity: income, security
             gains and pool-charged spending, i.e. the money the pool receives.
         months: The number of completed months both averages cover.
     """
 
     planned_total: Decimal
+    unplanned_average: Decimal
     pool_average: Decimal
     months: int
 
     @property
     def surplus(self) -> Decimal:
-        """The pool's headroom over the plans, negative when they exceed it.
+        """The pool's headroom over the plans and unplanned spending.
 
         Examples:
-            >>> SuggestionSummary(Decimal("1000"), Decimal("1200"), 12).surplus
-            Decimal('200')
+            >>> SuggestionSummary(
+            ...     Decimal("1000"), Decimal("100"), Decimal("1200"), 12
+            ... ).surplus
+            Decimal('100')
         """
-        return self.pool_average - self.planned_total
+        return self.pool_average - self.planned_total - self.unplanned_average
 
 
 @dataclass(frozen=True, slots=True)
@@ -3394,7 +3408,7 @@ def build_suggestions(
         months=months,
         rows=tuple(rows),
         groups=_suggestion_groups(rows),
-        summary=_suggestion_summary(result, months, anchor),
+        summary=_suggestion_summary(result, rows, months, anchor),
     )
 
 
@@ -3693,6 +3707,7 @@ def _reading(
 
 def _suggestion_summary(
     result: BudgetResult,
+    rows: list[SuggestionRow],
     months: tuple[date, ...],
     anchor: date,
 ) -> SuggestionSummary:
@@ -3700,11 +3715,15 @@ def _suggestion_summary(
 
     The planned total sums every open envelope's resolved monthly amount, plus
     each goal envelope's on-track monthly contribution (its goal spread over
-    its schedule). The pool average is the mean monthly net pool activity —
-    income and security gains, less pool-charged spending.
+    its schedule). The unplanned average adds the spending of open, non-goal
+    envelopes with no plan, which the plans do not cover. The pool average is
+    the mean monthly net pool activity — income and security gains, less
+    pool-charged spending.
 
     Args:
         result: The computed budget.
+        rows: The review rows, for the unplanned spending those with no plan
+            contribute.
         months: The sampled months.
         anchor: The date the current plans are evaluated at.
 
@@ -3722,9 +3741,8 @@ def _suggestion_summary(
             if monthly is not None:
                 total += monthly
         elif plan.goal is not None:
-            schedule = envelope.goal_schedule(anchor)
-            if schedule is not None and schedule.total > 0:
-                total += _round_to_cent(plan.goal / schedule.total)
+            total += goal_monthly_contribution(envelope, anchor)
+    unplanned = sum((row.average for row in rows if row.reference is None), Decimal(0))
     pool_rows = [_maybe_row(result.pool, month) for month in months]
     samples = [row.activity for row in pool_rows if row is not None]
     pool_average = (
@@ -3734,9 +3752,58 @@ def _suggestion_summary(
     )
     return SuggestionSummary(
         planned_total=_round_to_cent(total),
+        unplanned_average=_round_to_cent(unplanned),
         pool_average=pool_average,
         months=len(months),
     )
+
+
+def goal_monthly_contribution(envelope: Envelope, on: date) -> Decimal:
+    """Return a goal envelope's on-track monthly contribution.
+
+    The committed monthly allocation a goal plan implies: its goal spread evenly
+    over the whole schedule, from the month the goal first took effect to its
+    ``by`` month. It is the figure the affordability summary counts as planned,
+    regardless of how much has already been saved — a fully saved goal is still
+    a monthly commitment. (It is not the top-up still needed; the goal table's
+    per-month figure answers that separate question.)
+
+    Args:
+        envelope: The declared envelope.
+        on: The date to evaluate the plan at.
+
+    Returns:
+        The monthly contribution, rounded to the cent; zero when the envelope is
+        not a goal or its schedule is empty.
+
+    Examples:
+        >>> from decimal import Decimal
+        >>> envelope = Envelope(
+        ...     "Emergency",
+        ...     date(2026, 1, 1),
+        ...     None,
+        ...     Plan(
+        ...         goal=Decimal("6000"),
+        ...         goal_currency="USD",
+        ...         by=date(2026, 12, 31),
+        ...     ),
+        ...     (),
+        ... )
+        >>> goal_monthly_contribution(envelope, date(2026, 3, 15))
+        Decimal('500.00')
+        >>> goal_monthly_contribution(
+        ...     Envelope("Misc", date(2026, 1, 1), None, Plan(), ()),
+        ...     date(2026, 3, 15),
+        ... )
+        Decimal('0')
+    """
+    plan = envelope.effective(on)
+    if plan.goal is None or plan.by is None:
+        return Decimal(0)
+    schedule = envelope.goal_schedule(on)
+    if schedule is None or schedule.total <= 0:
+        return Decimal(0)
+    return _round_to_cent(plan.goal / schedule.total)
 
 
 def suggestion_cells(row: SuggestionRow) -> tuple[str, ...]:
@@ -3788,14 +3855,19 @@ def suggestion_summary_line(summary: SuggestionSummary, currency: str = "") -> s
         currency: The operating currency, appended to each amount when given.
 
     Returns:
-        The line, such as ``Plans allocate 1000.00/month; the pool averages
-        1200.00/month over 12 months (surplus 200.00)``.
+        The line, such as ``Plans allocate 1000.00 and unplanned spending
+        averages 100.00/month; the pool averages 1200.00/month over 12 months
+        (surplus 100.00)``.
 
     Examples:
-        >>> suggestion_summary_line(SuggestionSummary(Decimal(1000), Decimal(1200), 12))
-        'Plans allocate 1000.00/month; the pool averages 1200.00/month over 12 months (surplus 200.00)'
+        >>> suggestion_summary_line(
+        ...     SuggestionSummary(
+        ...         Decimal(1000), Decimal(100), Decimal(1200), 12
+        ...     )
+        ... )
+        'Plans allocate 1000.00 and unplanned spending averages 100.00/month; the pool averages 1200.00/month over 12 months (surplus 100.00)'
     """
-    delta = summary.pool_average - summary.planned_total
+    delta = summary.surplus
     note = (
         f"surplus {_money(delta, currency)}"
         if delta >= 0
@@ -3803,7 +3875,421 @@ def suggestion_summary_line(summary: SuggestionSummary, currency: str = "") -> s
     )
     span = "month" if summary.months == 1 else "months"
     return (
-        f"Plans allocate {_money(summary.planned_total, currency)}/month; "
+        f"Plans allocate {_money(summary.planned_total, currency)} and unplanned "
+        f"spending averages {_money(summary.unplanned_average, currency)}/month; "
         f"the pool averages {_money(summary.pool_average, currency)}/month over "
         f"{summary.months} {span} ({note})"
+    )
+
+
+#: The default window, in completed months, the budget editor's ``Avg`` column
+#: and its unplanned-spending figure sample.
+BUDGET_WINDOW = 12
+
+#: The short window the budget editor's ``Avg 3 mo`` column samples.
+BUDGET_SHORT_WINDOW = 3
+
+#: How far above a trailing average a plan must sit to read as "way over"
+#: saving, as a multiple of the average. A plan at or below the average is
+#: "over" saving (or "under" when below); one this far above it is flagged
+#: separately, since over-committing is its own problem. A heuristic, easy to
+#: tune.
+BUDGET_OVER_SAVING_FACTOR = Decimal("1.5")
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetEditorRow:
+    """One envelope's row in the budget editor.
+
+    A read-only projection of an envelope at the effective month: what its plan
+    says now, what it has spent, and whether a later-dated change caps the new
+    value. The editor's inputs, and every saved value, are recomputed by the
+    server with :class:`~decimal.Decimal`; this only describes the starting
+    point.
+
+    Attributes:
+        name: The envelope's name.
+        parent: The grouping label, or ``None``.
+        index: The row's position, used to name the editor form's fields.
+        plan_label: The current plan as written — a number, an ``avgN``,
+            ``<monthly> up to <ceiling>`` or ``"-"``.
+        current_monthly: The resolved monthly amount in force at the effective
+            month's end, or ``None`` when the plan sets no ``monthly``.
+        up_to: The ``up-to`` ceiling in force, or ``None``.
+        is_goal: Whether the envelope is a goal (read-only in the editor).
+        goal_contribution: A goal's on-track monthly contribution, else zero.
+        avg_short: The average spend over :data:`BUDGET_SHORT_WINDOW` completed
+            months, or ``None`` with no history.
+        avg_long: The average spend over :data:`BUDGET_WINDOW` completed months,
+            or ``None`` with no history.
+        cover_short: How the current plan reads against ``avg_short`` —
+            ``"under"``, ``"over"`` or ``"high"`` (well over) — or ``None`` when
+            there is no plan or no history to compare.
+        cover_long: The same for ``avg_long``.
+        later_plan: Whether a ``plan`` or ``unplan`` exists after the effective
+            month, so a new value would only hold until then.
+    """
+
+    name: str
+    parent: str | None
+    index: int
+    plan_label: str
+    current_monthly: Decimal | None
+    up_to: Decimal | None
+    is_goal: bool
+    goal_contribution: Decimal
+    avg_short: Decimal | None
+    avg_long: Decimal | None
+    cover_short: str | None
+    cover_long: str | None
+    later_plan: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetEditorGroup:
+    """Budget editor rows sharing a parent category.
+
+    Mirrors :class:`EnvelopeGroup`, so the editor groups and orders exactly as
+    the Envelopes grid does.
+
+    Attributes:
+        parent: The grouping label, or ``None`` for envelopes with no parent.
+        rows: The member rows, in alphabetical order.
+    """
+
+    parent: str | None
+    rows: tuple[BudgetEditorRow, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetFooting:
+    """The budget editor's live affordability footer.
+
+    Attributes:
+        planned: The monthly allocation the plans commit to at the effective
+            month — every row's resolved monthly amount plus each goal's
+            on-track contribution.
+        unplanned: The summed average spend of rows with no plan, which the
+            plans do not cover.
+        pool_average: The average monthly net pool activity, the footer's
+            default expected income.
+        expected_income: The expected income the footer was rendered with — the
+            pool average by default; the form may edit it.
+        left: ``expected_income - planned - unplanned``, negative when the plans
+            and unplanned spending exceed the money reaching the pool.
+        months: The completed months both averages cover.
+    """
+
+    planned: Decimal
+    unplanned: Decimal
+    pool_average: Decimal
+    expected_income: Decimal
+    left: Decimal
+    months: int
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetEditor:
+    """A pure, editable view of a budget at one effective month.
+
+    The Budget tab renders this: one row per envelope open in the effective
+    month, grouped by parent, with the current plan, trailing spending, and the
+    footer's affordability totals. It reads the plan at the effective month's
+    end — so a future month is set, not just reviewed — while the history
+    columns sample completed months relative to ``today``. Writes are appended
+    as ordinary ``plan``/``unplan`` directives by the caller; this view never
+    touches the ledger.
+
+    Attributes:
+        has_start: Whether the ledger has a start directive.
+        currency: The operating currency.
+        month: The first day of the effective month, or ``None`` without one.
+        months: The completed months the history columns sampled, ascending.
+        rows: One :class:`BudgetEditorRow` per open envelope, alphabetical.
+        groups: The rows grouped by parent, matching the Envelopes grid.
+        footing: The affordability footer, or ``None`` without a start.
+    """
+
+    has_start: bool
+    currency: str
+    month: date | None
+    months: tuple[date, ...]
+    rows: tuple[BudgetEditorRow, ...]
+    groups: tuple[BudgetEditorGroup, ...]
+    footing: BudgetFooting | None
+
+
+def build_budget(
+    result: BudgetResult,
+    on: date,
+    *,
+    today: date | None = None,
+    window: int = BUDGET_WINDOW,
+) -> BudgetEditor:
+    """Build the budget editor's view of a ledger at an effective month.
+
+    Evaluates every envelope's plan at the end of ``on``'s month — including a
+    future month, so the editor sets the plan rather than only reviewing it —
+    while the history columns sample completed months relative to ``today``, so
+    a future effective month never averages projected months. Pure: the wall
+    clock is the caller's to pass as ``today``.
+
+    Args:
+        result: The computed budget.
+        on: A date in the effective month.
+        today: A date in the current month, the anchor for the completed months
+            the history columns sample. ``None`` evaluates as of ``on``.
+        window: How many completed months the long average and overspent count
+            sample.
+
+    Returns:
+        The :class:`BudgetEditor`. When tracking is not configured it has
+        ``has_start = False`` and no rows.
+
+    Examples:
+        >>> from beancount_envelope_budget.core import BudgetResult
+        >>> empty = BudgetResult(None, "USD", (), (), (), (), ())
+        >>> build_budget(empty, date(2026, 1, 1)).has_start
+        False
+    """
+    if today is None:
+        today = on
+    if result.start is None or not result.months:
+        return BudgetEditor(
+            has_start=False,
+            currency=result.operating_currency,
+            month=None,
+            months=(),
+            rows=(),
+            groups=(),
+            footing=None,
+        )
+    cutoff = _suggestion_anchor(result, today)
+    months = _suggestion_months(result, window, cutoff)
+    short = _suggestion_months(result, BUDGET_SHORT_WINDOW, cutoff)
+    rows: list[BudgetEditorRow] = []
+    for index, report in enumerate(
+        sorted(result.envelopes, key=lambda item: _sort_key(item.name))
+    ):
+        row = _budget_row(report, index, on, months, short)
+        if row is not None:
+            rows.append(row)
+    return BudgetEditor(
+        has_start=True,
+        currency=result.operating_currency,
+        month=month_of(on),
+        months=months,
+        rows=tuple(rows),
+        groups=_budget_groups(rows),
+        footing=_budget_footing(result, rows, months),
+    )
+
+
+def _open_in_month(envelope: Envelope, month: date) -> bool:
+    """Whether an envelope is open at any point in a month.
+
+    Args:
+        envelope: The declared envelope.
+        month: Any date within the month.
+
+    Returns:
+        True when the envelope opened on or before the month's last day and had
+        not closed before its first.
+    """
+    first = month.replace(day=1)
+    last = _last_day(month)
+    if envelope.opened > last:
+        return False
+    return envelope.closed is None or envelope.closed >= first
+
+
+def _budget_row(
+    report: EnvelopeReport,
+    index: int,
+    on: date,
+    months: tuple[date, ...],
+    short: tuple[date, ...],
+) -> BudgetEditorRow | None:
+    """Build one budget editor row, or ``None`` when the envelope is not open.
+
+    Args:
+        report: The envelope's report.
+        index: The row's position among the editor rows.
+        on: A date in the effective month.
+        months: The completed months the long average samples.
+        short: The completed months the short average samples.
+
+    Returns:
+        The :class:`BudgetEditorRow`, or ``None`` when the envelope is closed
+        in the effective month.
+    """
+    envelope = report.envelope
+    month = month_of(on)
+    if not _open_in_month(envelope, month):
+        return None
+    at = _last_day(on)
+    plan = envelope.effective(at)
+    opened = month_of(envelope.opened)
+    avg_short = _window_average(report, short, opened)
+    avg_long = _window_average(report, months, opened)
+    is_goal = plan.goal is not None
+    current = _monthly_amount(report, at)
+    allowance = plan.up_to is not None
+    return BudgetEditorRow(
+        name=envelope.name,
+        parent=envelope.parent,
+        index=index,
+        plan_label=_plan_label(plan),
+        current_monthly=current,
+        up_to=plan.up_to,
+        is_goal=is_goal,
+        goal_contribution=(
+            goal_monthly_contribution(envelope, at) if is_goal else Decimal(0)
+        ),
+        avg_short=avg_short,
+        avg_long=avg_long,
+        cover_short=_coverage_verdict(current, avg_short, allowance=allowance),
+        cover_long=_coverage_verdict(current, avg_long, allowance=allowance),
+        later_plan=any(change.date > at for change in envelope.plans),
+    )
+
+
+def _coverage_verdict(
+    plan: Decimal | None,
+    average: Decimal | None,
+    *,
+    allowance: bool,
+) -> str | None:
+    """Read a plan against a trailing spending average.
+
+    A plain ``monthly`` plan below its average under-funds the envelope
+    (``"under"``); above it, it saves ahead (``"over"``), and this far above it
+    it is over-committing (``"high"``, at
+    :data:`BUDGET_OVER_SAVING_FACTOR` times the average). An ``up-to`` envelope's
+    ``monthly`` is a per-month allowance that is expected to sit above spending
+    while it fills toward its ceiling, so only overspending the allowance reads
+    (``"under"``); it is never ``"over"`` or ``"high"``. A goal, or a row with no
+    plan or no history, has no verdict.
+
+    Args:
+        plan: The resolved monthly amount, or ``None``.
+        average: The trailing spending average, or ``None``.
+        allowance: Whether the plan's ``monthly`` is an ``up-to`` allowance.
+
+    Returns:
+        ``"under"``, ``"over"``, ``"high"`` or ``None``.
+
+    Examples:
+        >>> _coverage_verdict(Decimal("300"), Decimal("500"), allowance=False)
+        'under'
+        >>> _coverage_verdict(Decimal("550"), Decimal("500"), allowance=False)
+        'over'
+        >>> _coverage_verdict(Decimal("800"), Decimal("500"), allowance=False)
+        'high'
+        >>> _coverage_verdict(Decimal("800"), Decimal("500"), allowance=True) is None
+        True
+        >>> _coverage_verdict(None, Decimal("500"), allowance=False) is None
+        True
+        >>> _coverage_verdict(Decimal("300"), Decimal("500"), allowance=True)
+        'under'
+    """
+    if plan is None or average is None:
+        return None
+    if plan < average:
+        return "under"
+    if allowance:
+        return None
+    if plan >= average * BUDGET_OVER_SAVING_FACTOR:
+        return "high"
+    return "over"
+
+
+def _window_average(
+    report: EnvelopeReport,
+    months: tuple[date, ...],
+    opened: date,
+) -> Decimal | None:
+    """Average an envelope's spending over sampled months.
+
+    Args:
+        report: The envelope's report.
+        months: The completed months to sample.
+        opened: The month the envelope opened, before which it has no history.
+
+    Returns:
+        The average spending over the sampled months, or ``None`` with none.
+    """
+    spends, _under, _on, _over, _overspent = _sample_months(report, months, opened)
+    if not spends:
+        return None
+    return _round_to_cent(sum(spends, Decimal(0)) / len(spends))
+
+
+def _budget_groups(rows: list[BudgetEditorRow]) -> tuple[BudgetEditorGroup, ...]:
+    """Group budget editor rows by parent, matching the Envelopes grid's order.
+
+    Args:
+        rows: The editor rows, in alphabetical order.
+
+    Returns:
+        One :class:`BudgetEditorGroup` per distinct parent, with envelopes that
+        have no parent forming a headingless group placed last.
+    """
+    buckets: dict[str | None, list[BudgetEditorRow]] = {}
+    for row in rows:
+        buckets.setdefault(row.parent, []).append(row)
+    ordered_parents = sorted(
+        (parent for parent in buckets if parent is not None), key=_sort_key
+    )
+    headings: list[str | None] = [*ordered_parents]
+    if None in buckets:
+        headings.append(None)
+    return tuple(
+        BudgetEditorGroup(parent=parent, rows=tuple(buckets[parent]))
+        for parent in headings
+    )
+
+
+def _budget_footing(
+    result: BudgetResult,
+    rows: list[BudgetEditorRow],
+    months: tuple[date, ...],
+) -> BudgetFooting:
+    """Build the editor's affordability footer.
+
+    Args:
+        result: The computed budget, for the pool average.
+        rows: The editor rows.
+        months: The completed months the pool average samples.
+
+    Returns:
+        The :class:`BudgetFooting`, defaulting expected income to the pool
+        average.
+    """
+    planned = sum((row.current_monthly or Decimal(0) for row in rows), Decimal(0))
+    planned += sum((row.goal_contribution for row in rows), Decimal(0))
+    unplanned = sum(
+        (
+            row.avg_long or Decimal(0)
+            for row in rows
+            if not row.is_goal and row.current_monthly is None
+        ),
+        Decimal(0),
+    )
+    pool_rows = [_maybe_row(result.pool, month) for month in months]
+    samples = [row.activity for row in pool_rows if row is not None]
+    pool_average = (
+        _round_to_cent(sum(samples, Decimal(0)) / len(samples))
+        if samples
+        else Decimal(0)
+    )
+    planned = _round_to_cent(planned)
+    unplanned = _round_to_cent(unplanned)
+    return BudgetFooting(
+        planned=planned,
+        unplanned=unplanned,
+        pool_average=pool_average,
+        expected_income=pool_average,
+        left=_round_to_cent(pool_average - planned - unplanned),
+        months=len(months),
     )

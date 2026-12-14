@@ -24,6 +24,7 @@ export default {
     watch_month_strip();
     setup_collapse();
     setup_popovers();
+    setup_budget();
     const api = ctx && ctx.api;
     if (!api) {
       return;
@@ -304,6 +305,208 @@ function popover_of(toggle) {
   const host = toggle.closest(".envelope-pop-host");
   const pop = host && host.querySelector(".envelope-pop, .envelope-detail");
   return pop instanceof HTMLElement ? pop : null;
+}
+
+/**
+ * Wire the budget editor: live totals and the history fill buttons.
+ *
+ * The row inputs and the expected-income field drive a footer that the server
+ * has already rendered; this only recalculates it as values are typed, so the
+ * calculator works with or without a save. Every saved value is recomputed
+ * server-side in Decimal, so this never decides what the ledger holds. A blank
+ * row keeps the plan in force; an `avgN` value has no numeric figure here, so
+ * it is shown as typed and left out of the running total.
+ */
+function setup_budget() {
+  const form = document.querySelector("form[data-budget]");
+  if (!(form instanceof HTMLFormElement)) {
+    return;
+  }
+  const rows = [...form.querySelectorAll(".envelope-budget-row[data-row]")];
+  const income = form.querySelector(".envelope-budget-income");
+  const planned_out = form.querySelector(".envelope-budget-planned");
+  const unplanned_out = form.querySelector(".envelope-budget-unplanned");
+  const left_out = form.querySelector(".envelope-budget-left");
+  const factor = Number.parseFloat(form.dataset.overFactor ?? "") || 1.5;
+
+  const cents = (value) => {
+    const number = Number.parseFloat(value);
+    return Number.isFinite(number) ? Math.round(number * 100) : null;
+  };
+
+  // How an applied monthly amount reads against one trailing average:
+  // "under" (below it), "over" (above but within the factor), "high" (this far
+  // above it — over-committing), or null. An up-to allowance is expected above
+  // spending while the fund fills, so it only ever reads "under".
+  const coverage = (plan, average, allowance) => {
+    if (plan === null || average === null) {
+      return null;
+    }
+    if (plan < average) {
+      return "under";
+    }
+    if (allowance) {
+      return null;
+    }
+    return plan >= average * factor ? "high" : "over";
+  };
+
+  const paint = (cell, verdict, span) => {
+    if (!(cell instanceof HTMLElement)) {
+      return;
+    }
+    for (const name of ["under", "over", "high"]) {
+      cell.classList.toggle(`envelope-budget-cover-${name}`, verdict === name);
+    }
+    if (verdict === null) {
+      cell.removeAttribute("title");
+      return;
+    }
+    const word =
+      verdict === "under" ? "below" : verdict === "high" ? "well above" : "above";
+    cell.title = `the plan is ${word} the ${span} average`;
+  };
+
+  const row_monthly = (row) => {
+    const input = row.querySelector(".envelope-budget-value");
+    const unit = row.querySelector("select[name^='unit_']");
+    if (!(input instanceof HTMLInputElement)) {
+      return null;
+    }
+    const raw = input.value.trim();
+    if (!raw) {
+      return { cents: null, text: "" };
+    }
+    if (/^avg\d+$/i.test(raw)) {
+      return { cents: null, text: raw };
+    }
+    const amount = cents(raw);
+    if (amount === null || amount < 0) {
+      return { cents: null, text: "" };
+    }
+    if (unit instanceof HTMLSelectElement && unit.value === "yr") {
+      const monthly = Math.round(amount / 12);
+      return { cents: monthly, text: (monthly / 100).toFixed(2) };
+    }
+    return { cents: amount, text: (amount / 100).toFixed(2) };
+  };
+
+  const recalc = () => {
+    let planned = 0;
+    let unplanned = 0;
+    for (const row of rows) {
+      const goal = row.dataset.goal === "1";
+      const current = cents(row.dataset.current ?? "");
+      const contribution = cents(row.dataset.contribution ?? "");
+      const monthly_out = row.querySelector(".envelope-budget-monthly");
+      const change_out = row.querySelector(".envelope-budget-change");
+      if (goal) {
+        planned += contribution ?? 0;
+        continue;
+      }
+      const resolved = row_monthly(row);
+      const edited = Boolean(resolved && (resolved.cents !== null || resolved.text));
+      let monthly = current;
+      if (resolved && resolved.cents !== null) {
+        monthly = resolved.cents;
+      } else if (resolved && resolved.text) {
+        monthly = null;
+      }
+      if (monthly_out instanceof HTMLElement) {
+        monthly_out.textContent =
+          monthly === null ? (resolved?.text ?? "") : cents_text(monthly);
+      }
+      if (change_out instanceof HTMLElement) {
+        change_out.textContent =
+          edited && monthly !== null ? cents_text(monthly - (current ?? 0)) : "";
+      }
+      const allowance = row.dataset.upTo === "1";
+      const avg_cells = row.querySelectorAll(".envelope-budget-avg");
+      paint(
+        avg_cells[0],
+        coverage(monthly, cents(row.dataset.avgShort ?? ""), allowance),
+        "3-month",
+      );
+      paint(
+        avg_cells[1],
+        coverage(monthly, cents(row.dataset.avgLong ?? ""), allowance),
+        "12-month",
+      );
+      planned += monthly ?? 0;
+      if (row.dataset.hasPlan !== "1" && !edited) {
+        unplanned += cents(row.dataset.avgLong ?? "") ?? 0;
+      }
+    }
+    const income_cents = cents(
+      income instanceof HTMLInputElement ? income.value : "",
+    );
+    const expected = income_cents ?? 0;
+    const left = expected - planned - unplanned;
+    if (planned_out instanceof HTMLElement) {
+      planned_out.textContent = cents_text(planned);
+    }
+    if (unplanned_out instanceof HTMLElement) {
+      unplanned_out.textContent = cents_text(unplanned);
+    }
+    if (left_out instanceof HTMLElement) {
+      left_out.textContent = cents_text(left);
+      left_out.classList.toggle("envelope-neg", left < 0);
+    }
+  };
+
+  for (const input of form.querySelectorAll(".envelope-budget-value, .envelope-budget-income, select[name^='unit_']")) {
+    input.addEventListener("input", recalc);
+    input.addEventListener("change", recalc);
+  }
+
+  for (const row of rows) {
+    for (const button of row.querySelectorAll(".envelope-budget-fill")) {
+      button.addEventListener("click", () => {
+        const which = button.dataset.fill === "12" ? "avgLong" : "avgShort";
+        const value = row.dataset[which] ?? "";
+        const input = row.querySelector(".envelope-budget-value");
+        const unit = row.querySelector("select[name^='unit_']");
+        if (input instanceof HTMLInputElement && value) {
+          input.value = value;
+          if (unit instanceof HTMLSelectElement) {
+            unit.value = "mo";
+          }
+          recalc();
+        }
+      });
+    }
+  }
+
+  const fill_all = form.querySelector(".envelope-budget-fill-all");
+  if (fill_all instanceof HTMLElement) {
+    fill_all.addEventListener("click", () => {
+      for (const row of rows) {
+        if (row.dataset.goal === "1" || row.dataset.hasPlan === "1") {
+          continue;
+        }
+        const input = row.querySelector(".envelope-budget-value");
+        if (input instanceof HTMLInputElement && !input.value.trim()) {
+          const value = row.dataset.avgLong ?? "";
+          if (value) {
+            input.value = value;
+          }
+        }
+      }
+      recalc();
+    });
+  }
+
+  recalc();
+}
+
+/**
+ * Format a whole number of cents as a two-decimal string.
+ *
+ * @param {number} amount
+ * @returns {string}
+ */
+function cents_text(amount) {
+  return (amount / 100).toFixed(2);
 }
 
 /**
