@@ -406,6 +406,7 @@ def _suggest_json(
                 if summary is None
                 else {
                     "planned_total": f"{summary.planned_total:.2f}",
+                    "unplanned_average": f"{summary.unplanned_average:.2f}",
                     "pool_average": f"{summary.pool_average:.2f}",
                     "surplus": f"{summary.surplus:.2f}",
                     "months": summary.months,
@@ -2025,14 +2026,15 @@ def _suggest_rows(result: BudgetResult, latest: date) -> list[tuple[str, ...]]:
 
 
 def _months_remaining(anchor: date, by: date) -> int:
-    """Count the funding months from an anchor to a deadline.
+    """Count the whole months from an anchor month to a deadline.
 
     Args:
         anchor: The current month (the last month in the ledger).
         by: The deadline.
 
     Returns:
-        The number of whole months from the anchor month to ``by``, inclusive.
+        The number of whole months from the anchor month to ``by``'s month, not
+        counting the anchor month itself.
     """
     return (by.year - anchor.year) * 12 + (by.month - anchor.month)
 

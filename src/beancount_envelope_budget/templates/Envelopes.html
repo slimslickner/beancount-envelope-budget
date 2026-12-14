@@ -1,13 +1,13 @@
 {% set mode = request.args.get('view') %}
 {% set reports = mode == 'monthly_reports' %}
-{% set review = mode == 'plan_review' %}
+{% set budget = mode == 'budget' or mode == 'plan_review' %}
 {% set history_mode = mode == 'envelope' %}
 {% set dash = extension.reports() if reports else none %}
-{% set suggestions = extension.suggestions() if review else none %}
+{% set editor = extension.budget(request.args.get('month')) if budget else none %}
 {% set history = extension.history(request.args.get('envelope')) if history_mode else none %}
-{% set view = none if reports or review or history_mode else extension.report(request.args.get('month'), request.args.get('months')) %}
-{% set has_start = dash.has_start if reports else suggestions.has_start if review else history.has_start if history_mode else view.has_start %}
-{% set currency = dash.currency if reports else suggestions.currency if review else history.currency if history_mode else view.currency %}
+{% set view = none if reports or budget or history_mode else extension.report(request.args.get('month'), request.args.get('months')) %}
+{% set has_start = dash.has_start if reports else editor.has_start if budget else history.has_start if history_mode else view.has_start %}
+{% set currency = dash.currency if reports else editor.currency if budget else history.currency if history_mode else view.currency %}
 {% set today = extension.today_month() %}
 {% set colors = extension.color_closing_balance %}
 {% set show_opening = extension.show_opening %}
@@ -110,7 +110,7 @@
         background: var(--background, #fff);
         border-bottom: 1px solid rgba(128, 128, 128, 0.5);
       }
-      .envelope-report:not(:has(.envelope-reports)):not(:has(.envelope-review)):not(:has(.envelope-history)) .envelope-nav {
+      .envelope-report:not(:has(.envelope-reports)):not(:has(.envelope-budget)):not(:has(.envelope-history)) .envelope-nav {
         position: sticky;
         top: 0;
         z-index: 5;
@@ -842,53 +842,106 @@
         color: rgba(128, 128, 128, 1);
         font-size: 0.85em;
       }
-      /* The Plan Review tab: a trailing-window table of spending against plan,
-         with an affordability summary above it. */
-      .envelope-review {
+      /* The Budget tab: one row per open envelope, editable monthly amounts, a
+         history fill, and an affordability footer. */
+      .envelope-budget {
         overflow-x: auto;
       }
-      .envelope-review-summary {
-        margin: 0.25rem 0 0.75rem;
+      .envelope-budget-pick {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        align-items: center;
+        margin-bottom: 0.75rem;
       }
-      .envelope-review-table {
+      .envelope-budget-pick input,
+      .envelope-budget-pick button {
+        font: inherit;
+      }
+      .envelope-budget-table {
         border-collapse: collapse;
         width: auto;
       }
-      .envelope-review-table th,
-      .envelope-review-table td {
-        padding: 0.25rem 0.75rem;
+      .envelope-budget-table th,
+      .envelope-budget-table td {
+        padding: 0.25rem 0.6rem;
         border-bottom: 1px solid rgba(128, 128, 128, 0.35);
-        text-align: right;
-        font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }
-      .envelope-review-table th:first-child,
-      .envelope-review-table td:first-child {
-        text-align: left;
+      .envelope-budget-table th.num,
+      .envelope-budget-table td.num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
       }
-      .envelope-review-group th {
+      .envelope-budget-group th {
         padding-top: 0.6rem;
         text-align: left;
         font-weight: 600;
       }
-      .envelope-review-legend {
-        margin-top: 0.75rem;
-        font-size: 0.85em;
-        opacity: 0.85;
+      .envelope-budget-name {
+        text-align: left;
       }
-      .envelope-review-legend dl {
-        display: grid;
-        grid-template-columns: max-content 1fr;
-        gap: 0.1rem 0.75rem;
-        margin: 0.25rem 0 0;
+      /* The plan-versus-average reading tints the Avg cells the same way the
+         grid tints a closing balance: amber when the plan is below what was
+         spent, green when it is above, red when it is well above (this far
+         above, over-committing). Scoped to `.envelope-report` so they beat
+         Fava's `td.num { color: ... }`, exactly as the balance colours do. */
+      .envelope-report .envelope-budget-cover-under {
+        color: var(--warning, #edd431);
+        color: light-dark(#7d6100, #edd431);
       }
-      .envelope-review-legend dt {
+      .envelope-report .envelope-budget-cover-over {
+        color: var(--diff-positive, #35973d);
+      }
+      .envelope-report .envelope-budget-cover-high {
+        color: var(--diff-negative, #973535);
+      }
+      .envelope-budget-ceiling {
+        opacity: 0.8;
+      }
+      .envelope-budget-warn {
+        margin-left: 0.35rem;
+        padding: 0 0.3rem;
+        border-radius: 0.6rem;
+        background: rgba(200, 150, 0, 0.2);
+        font-size: 0.8em;
         font-weight: 600;
       }
-      .envelope-review-legend dd {
-        margin: 0;
+      .envelope-budget-value {
+        width: 8rem;
+        font: inherit;
+        text-align: right;
       }
-      .envelope-review-note {
+      .envelope-budget-fill {
+        font: inherit;
+        cursor: pointer;
+      }
+      .envelope-budget-readonly {
+        opacity: 0.8;
+      }
+      .envelope-budget-footing {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1rem;
+        align-items: center;
+        margin-top: 0.75rem;
+        font-variant-numeric: tabular-nums;
+      }
+      .envelope-budget-income {
+        width: 8rem;
+        font: inherit;
+        text-align: right;
+      }
+      .envelope-budget-actions {
+        display: flex;
+        gap: 0.5rem;
+        margin-top: 0.75rem;
+      }
+      .envelope-budget-actions button {
+        font: inherit;
+        cursor: pointer;
+      }
+      .envelope-budget-note {
         margin-top: 0.75rem;
         font-size: 0.85em;
         opacity: 0.8;
@@ -972,10 +1025,10 @@
       }
     </style>
 
-    <h2>{{ 'Plan Review' if review else 'Monthly Reports' if reports else 'Envelopes' }} <small>in {{ currency }}</small></h2>
+    <h2>{{ 'Budget' if budget else 'Monthly Reports' if reports else 'Envelopes' }} <small>in {{ currency }}</small></h2>
 
     <div class="envelope-nav">
-      {% if not reports and not review and not history_mode %}
+      {% if not reports and not budget and not history_mode %}
         <a class="envelope-today" href="?month={{ today.strftime('%Y-%m') }}&amp;months={{ view.months|length }}">Today</a>
         <span class="envelope-months">
           {% for link in extension.month_nav(view.months) %}
@@ -1017,47 +1070,112 @@
         {% endif %}
       {% endif %}
       <span class="envelope-nav-tabs">
-        <a class="envelope-tab{{ '' if reports or review or history_mode else ' envelope-tab-active' }}" href="?">Envelopes</a>
+        <a class="envelope-tab{{ '' if reports or budget or history_mode else ' envelope-tab-active' }}" href="?">Envelopes</a>
         <a class="envelope-tab{{ ' envelope-tab-active' if reports else '' }}" href="?view=monthly_reports">Monthly Reports</a>
-        <a class="envelope-tab{{ ' envelope-tab-active' if review else '' }}" href="?view=plan_review">Plan Review</a>
+        <a class="envelope-tab{{ ' envelope-tab-active' if budget else '' }}" href="?view=budget">Budget</a>
         <a class="envelope-tab{{ ' envelope-tab-active' if history_mode else '' }}" href="?view=envelope">Envelope History</a>
       </span>
     </div>
 
-    {% if review %}
-      <div class="envelope-review">
-        {% if suggestions.summary %}
-          <p class="envelope-review-summary">{{ extension.suggestion_summary(suggestions.summary) }}</p>
-        {% endif %}
-        <p class="envelope-review-note">{{ extension.suggestion_note() }}</p>
-        {% if not suggestions.rows %}
-          <p>No completed months to review yet.</p>
+    {% if budget %}
+      <div class="envelope-budget">
+        <form class="envelope-budget-pick" method="get">
+          <input type="hidden" name="view" value="budget">
+          <label>Month <input type="month" name="month" value="{{ editor.month.strftime('%Y-%m') if editor.month else '' }}"></label>
+          <button type="submit">Show</button>
+        </form>
+        {% if not editor.has_start %}
+          <p>There is no start directive; nothing to budget yet.</p>
+        {% elif not editor.rows %}
+          <p>No envelopes are open in this month.</p>
         {% else %}
-          <table class="table envelope-review-table">
-            <thead>
-              <tr>{% for header in extension.suggestion_headers() %}<th>{{ header }}</th>{% endfor %}</tr>
-            </thead>
-            <tbody>
-              {% for group in suggestions.groups %}
-                {% if group.parent is not none %}
-                  <tr class="envelope-review-group"><th colspan="{{ extension.suggestion_headers() | length }}">{{ group.parent }}</th></tr>
-                {% endif %}
-                {% for row in group.rows %}
-                  <tr class="envelope-review-row">{% for cell in extension.suggestion_cells(row) %}<td>{{ cell }}</td>{% endfor %}</tr>
+          <form method="post" action="{{ base ~ 'commit' }}" data-budget data-over-factor="{{ extension.budget_over_factor() }}"{% if extension.writable %} data-create{% endif %}>
+            <input type="hidden" name="action" value="budget">
+            <input type="hidden" name="month" value="{{ editor.month.strftime('%Y-%m') }}">
+            <input type="hidden" name="rows" value="{{ editor.rows | length }}">
+            <table class="table envelope-budget-table">
+              <thead>
+                <tr>
+                  <th>Envelope</th>
+                  <th class="num">Current plan</th>
+                  <th class="num">Avg 3 mo</th>
+                  <th class="num">Avg 12 mo</th>
+                  <th>New value</th>
+                  <th>Unit</th>
+                  <th class="num">Monthly</th>
+                  <th class="num">Change</th>
+                  <th>Clear</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for group in editor.groups %}
+                  {% if group.parent is not none %}
+                    <tr class="envelope-budget-group"><th colspan="9">{{ group.parent }}</th></tr>
+                  {% endif %}
+                  {% for row in group.rows %}
+                    {% set index = row.index %}
+                    <tr class="envelope-budget-row" data-row
+                        data-current="{{ extension.budget_money(row.current_monthly) }}"
+                        data-goal="{{ '1' if row.is_goal else '0' }}"
+                        data-up-to="{{ '1' if row.up_to is not none else '0' }}"
+                        data-avg-short="{{ extension.budget_money(row.avg_short) }}"
+                        data-avg-long="{{ extension.budget_money(row.avg_long) }}"
+                        data-has-plan="{{ '1' if row.current_monthly is not none else '0' }}"
+                        data-contribution="{{ extension.budget_money(row.goal_contribution) }}">
+                      <td class="envelope-budget-name">
+                        <input type="hidden" name="envelope_{{ index }}" value="{{ row.name }}">
+                        {{ row.name }}
+                        {%- if row.up_to is not none %} <small class="envelope-budget-ceiling">up to {{ extension.budget_money(row.up_to) }}</small>{% endif %}
+                        {%- if row.later_plan %} <span class="envelope-budget-warn" title="A later-dated plan or unplan caps this change">later plan</span>{% endif %}
+                      </td>
+                      <td class="num">{{ row.plan_label }}</td>
+                      <td class="num envelope-budget-avg{{ (' envelope-budget-cover-' ~ row.cover_short) if row.cover_short else '' }}"{% if row.cover_short %} title="the plan is {{ 'below' if row.cover_short == 'under' else 'well above' if row.cover_short == 'high' else 'above' }} the 3-month average"{% endif %}>{{ extension.budget_money(row.avg_short) or '—' }}</td>
+                      <td class="num envelope-budget-avg{{ (' envelope-budget-cover-' ~ row.cover_long) if row.cover_long else '' }}"{% if row.cover_long %} title="the plan is {{ 'below' if row.cover_long == 'under' else 'well above' if row.cover_long == 'high' else 'above' }} the 12-month average"{% endif %}>{{ extension.budget_money(row.avg_long) or '—' }}</td>
+                      <td class="envelope-budget-input">
+                        {% if row.is_goal %}
+                          <span class="envelope-budget-readonly">read-only</span>
+                        {% else %}
+                          <input name="monthly_{{ index }}" class="envelope-budget-value" inputmode="decimal" placeholder="blank = no change">
+                          <button type="button" class="envelope-budget-fill" data-fill="3" title="Fill from the 3-month average">3</button>
+                          <button type="button" class="envelope-budget-fill" data-fill="12" title="Fill from the 12-month average">12</button>
+                        {% endif %}
+                      </td>
+                      <td class="envelope-budget-unit">
+                        {% if not row.is_goal %}
+                          <select name="unit_{{ index }}">
+                            <option value="mo">/mo</option>
+                            <option value="yr">/yr</option>
+                          </select>
+                        {% endif %}
+                      </td>
+                      <td class="num envelope-budget-monthly">{% if row.is_goal %}{{ extension.budget_money(row.goal_contribution) }}{% else %}{{ extension.budget_money(row.current_monthly) }}{% endif %}</td>
+                      <td class="num envelope-budget-change">{% if row.is_goal %}—{% endif %}</td>
+                      <td class="envelope-budget-clear">
+                        {% if extension.writable and not row.is_goal %}
+                          <label><input type="checkbox" name="clear_{{ index }}"> Clear</label>
+                        {% endif %}
+                      </td>
+                    </tr>
+                  {% endfor %}
                 {% endfor %}
-              {% endfor %}
-            </tbody>
-          </table>
-          <div class="envelope-review-legend">
-            <strong>Reading</strong>
-            <dl>
-              {% for reading, meaning in extension.suggestion_legend() %}
-                <dt>{{ reading }}</dt><dd>{{ meaning }}</dd>
-              {% endfor %}
-            </dl>
-          </div>
+              </tbody>
+            </table>
+            {% set footing = editor.footing %}
+            <div class="envelope-budget-footing">
+              <label>Expected income
+                <input class="envelope-budget-income" name="expected_income" inputmode="decimal" value="{{ extension.budget_money(footing.expected_income) }}">
+              </label>
+              <span>planned <span class="envelope-budget-planned">{{ extension.budget_money(footing.planned) }}</span></span>
+              <span>unplanned spending <span class="envelope-budget-unplanned">{{ extension.budget_money(footing.unplanned) }}</span></span>
+              <span>left to assign <span class="envelope-budget-left{{ ' envelope-neg' if footing.left < 0 else '' }}">{{ extension.budget_money(footing.left) }}</span></span>
+            </div>
+            <div class="envelope-budget-actions">
+              <button type="button" class="envelope-budget-fill-all">Fill unplanned from history</button>
+              {% if extension.writable %}<button type="submit">Save plans</button>{% endif %}
+            </div>
+          </form>
+          <p class="envelope-budget-note">Avg columns and fill buttons sample completed months; a saved plan starts on the first of the effective month (or the envelope's open date). Monthly values are stored; a yearly value is divided by twelve.</p>
         {% endif %}
-        <p class="envelope-review-note">Goal envelopes are excluded — they are savings contributions, not spending. This tab is advisory and never writes.</p>
       </div>
     {% elif reports %}
       <div class="envelope-reports">

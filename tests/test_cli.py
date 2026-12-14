@@ -411,7 +411,8 @@ def test_suggest_plan_review(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["suggest", _ledger("plan_review.bean")]) == 0
     out = capsys.readouterr().out
     assert "Spending vs plan — last 3 months" in out
-    assert "Plans allocate 1333.33 USD/month" in out
+    assert "Plans allocate 1333.33 USD" in out
+    assert "unplanned spending averages 40.00 USD/month" in out
     assert "Groceries" in out
     assert "under-saving" in out
     # Grouped by parent like the Envelopes grid.
@@ -436,7 +437,9 @@ def test_suggest_json(capsys: pytest.CaptureFixture[str]) -> None:
     payload = json.loads(capsys.readouterr().out)
     review = payload["plan_review"]
     assert review["summary"]["planned_total"] == "1333.33"
+    assert review["summary"]["unplanned_average"] == "40.00"
     assert review["summary"]["pool_average"] == "2000.00"
+    assert review["summary"]["surplus"] == "626.67"
     # Rows are emitted in grouped order, matching the tables.
     assert [row["envelope"] for row in review["rows"]] == [
         "Groceries",

@@ -2074,7 +2074,7 @@ def test_reports_nav_is_not_sticky() -> None:
     """The nav only sticks on the grid; the tabs that scroll the page do not."""
     html = _render(_extension("basic.bean"), {"view": "monthly_reports"})
     assert (
-        ".envelope-report:not(:has(.envelope-reports)):not(:has(.envelope-review)):not(:has(.envelope-history))"
+        ".envelope-report:not(:has(.envelope-reports)):not(:has(.envelope-budget)):not(:has(.envelope-history))"
         " .envelope-nav" in html
     )
 
@@ -2223,45 +2223,206 @@ def test_template_shows_the_prefill_reason(
     assert "top up 100.00" in html
 
 
-# --- Plan Review ------------------------------------------------------------
+# --- Budget editor ----------------------------------------------------------
 
 
-def test_plan_review_tab_is_rendered() -> None:
-    """The Plan Review tab shows the summary, grouped rows, legend and caveat."""
-    html = _render(_extension("plan_review.bean"), {"view": "plan_review"})
-    assert "Plan Review" in html
-    assert "Avg / month" in html
-    assert "Plans allocate 1333.33" in html
-    assert "Groceries" in html
+def test_budget_tab_is_rendered() -> None:
+    """The Budget tab shows the plan table, history columns and footer."""
+    html = _render(
+        _extension("plan_review.bean"), {"view": "budget", "month": "2024-03"}
+    )
+    assert "Current plan" in html
+    assert "Avg 3 mo" in html
+    assert "Avg 12 mo" in html
+    assert "New value" in html
+    assert "Overspent" not in html
+    assert "left to assign" in html
+    assert "Expected income" in html
+    # A plan below its trailing average is marked on the average cells, and the
+    # tint is scoped so it beats Fava's `td.num` colour.
+    assert "envelope-budget-cover-under" in html
+    assert ".envelope-report .envelope-budget-cover-under" in html
     # Grouped by parent, like the Envelopes grid.
-    assert "envelope-review-group" in html
+    assert "envelope-budget-group" in html
     assert ">Home<" in html
     assert ">Transport<" in html
-    # Every reading the window produces, plus the legend and the caveat.
-    assert "under-saving" in html
-    assert "over-saving" in html
-    assert "sinking fund" in html
-    assert "over allowance" in html
-    assert "no plan" in html
-    assert "filling toward its ceiling" in html
-    assert "experimental feature" in html
-    # The goal envelope is excluded from the rows.
-    assert "Vacation" not in html
-    assert "Goal envelopes are excluded" in html
+    # An up-to envelope shows its ceiling; a goal row is read-only.
+    assert "up to 1200.00" in html
+    assert "read-only" in html
+    assert "Vacation" in html
+    # Fun has no plan and spends 40/month, counted as unplanned.
+    assert "unplanned spending" in html
 
 
-def test_plan_review_tab_link_is_on_every_view() -> None:
-    """The Plan Review tab is reachable from the ledger grid."""
+def test_budget_tab_link_is_on_every_view() -> None:
+    """The Budget tab is reachable from the ledger grid."""
     html = _render(_extension("basic.bean"), {"month": "2024-01", "months": "1"})
-    assert 'href="?view=plan_review"' in html
-    assert ">Plan Review<" in html
+    assert 'href="?view=budget"' in html
+    assert ">Budget<" in html
 
 
-def test_plan_review_is_not_shown_by_default() -> None:
-    """The default view is the ledger grid, not the Plan Review."""
+def test_budget_reached_from_plan_review() -> None:
+    """The old Plan Review view now renders the Budget editor."""
+    html = _render(
+        _extension("plan_review.bean"), {"view": "plan_review", "month": "2024-03"}
+    )
+    assert "Current plan" in html
+    assert "left to assign" in html
+
+
+def test_budget_is_not_shown_by_default() -> None:
+    """The default view is the ledger grid, not the Budget editor."""
     html = _render(_extension("basic.bean"), {"month": "2024-01", "months": "1"})
-    assert "Avg / month" not in html
-    assert "Plans allocate" not in html
+    assert "Avg 3 mo" not in html
+    assert "left to assign" not in html
+
+
+def test_budget_action_writes_plans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A budget save appends one plan per changed row, yearly converted."""
+    recorded: list[tuple[Path, object]] = []
+    monkeypatch.setattr(
+        fava_ext, "_insert", lambda _ledger, path, entry: recorded.append((path, entry))
+    )
+    extension = _extension(
+        "budget_editor.bean",
+        config="{'write': 'Envelope.bean'}",
+        ledger_path=tmp_path / "main.bean",
+    )
+    entries = extension.perform(
+        {
+            "action": "budget",
+            "month": "2024-03",
+            "rows": "2",
+            "envelope_0": "Groceries",
+            "monthly_0": "500",
+            "unit_0": "mo",
+            "envelope_1": "Rent",
+            "monthly_1": "12000",
+            "unit_1": "yr",
+        }
+    )
+    assert [actions.render(entry) for entry in entries] == [
+        '2024-03-01 custom "envelope" "plan" "Groceries"\n  monthly: 500',
+        '2024-03-01 custom "envelope" "plan" "Rent"\n  monthly: 1000.00',
+    ]
+    assert [path for path, _entry in recorded] == [extension.write_target] * 2
+
+
+def test_budget_action_converts_a_thousand_a_year() -> None:
+    """1000 a year stores 83.33 a month, rounded half up."""
+    entries = fava_ext._budget_entries(
+        {
+            "action": "budget",
+            "month": "2024-03",
+            "rows": "1",
+            "envelope_0": "Groceries",
+            "monthly_0": "1000",
+            "unit_0": "yr",
+        },
+        _extension("budget_editor.bean")._result(),
+    )
+    assert actions.render(entries[0]) == (
+        '2024-03-01 custom "envelope" "plan" "Groceries"\n  monthly: 83.33'
+    )
+
+
+def test_budget_action_dates_on_the_open_date() -> None:
+    """A plan for a mid-month open is dated no earlier than the open."""
+    entries = fava_ext._budget_entries(
+        {
+            "action": "budget",
+            "month": "2024-02",
+            "rows": "1",
+            "envelope_0": "Rent",
+            "monthly_0": "2400",
+            "unit_0": "mo",
+        },
+        _extension("budget_editor.bean")._result(),
+    )
+    assert actions.render(entries[0]) == (
+        '2024-02-15 custom "envelope" "plan" "Rent"\n  monthly: 2400'
+    )
+
+
+def test_budget_action_writes_nothing_for_blank_or_unchanged() -> None:
+    """Blank rows and rows equal to the current plan write nothing."""
+    result = _extension("budget_editor.bean")._result()
+    with pytest.raises(ValueError, match="no changes to save"):
+        fava_ext._budget_entries(
+            {
+                "action": "budget",
+                "month": "2024-03",
+                "rows": "2",
+                "envelope_0": "Groceries",
+                "monthly_0": "",
+                "unit_0": "mo",
+                "envelope_1": "Rent",
+                "monthly_1": "2000",
+                "unit_1": "mo",
+            },
+            result,
+        )
+
+
+def test_budget_action_clears_a_plan() -> None:
+    """A clear row yields an unplan."""
+    entries = fava_ext._budget_entries(
+        {
+            "action": "budget",
+            "month": "2024-03",
+            "rows": "1",
+            "envelope_0": "Groceries",
+            "monthly_0": "",
+            "unit_0": "mo",
+            "clear_0": "on",
+        },
+        _extension("budget_editor.bean")._result(),
+    )
+    assert actions.render(entries[0]) == (
+        '2024-03-01 custom "envelope" "unplan" "Groceries"'
+    )
+
+
+def test_budget_action_rejects_a_negative_value() -> None:
+    """A negative plan amount is refused before anything is written."""
+    with pytest.raises(ValueError, match="cannot be negative"):
+        fava_ext._budget_entries(
+            {
+                "action": "budget",
+                "month": "2024-03",
+                "rows": "1",
+                "envelope_0": "Groceries",
+                "monthly_0": "-5",
+                "unit_0": "mo",
+            },
+            _extension("budget_editor.bean")._result(),
+        )
+
+
+def test_budget_action_keeps_an_up_to_ceiling() -> None:
+    """Editing an up-to envelope's allowance keeps its ceiling."""
+    entry = fava_ext._budget_entries(
+        {
+            "action": "budget",
+            "month": "2024-03",
+            "rows": "1",
+            "envelope_0": "Gifts",
+            "monthly_0": "250",
+            "unit_0": "mo",
+        },
+        _extension("plan_review.bean")._result(),
+    )[0]
+    # The plan names only monthly; the ceiling carries through the merge.
+    assert "up-to" not in actions.render(entry)
+    text = (_LEDGERS / "plan_review.bean").read_text() + "\n" + actions.render(entry)
+    extension = _extension_from_text(text)
+    report = extension._result().envelope("Gifts")
+    assert report is not None
+    plan = report.envelope.effective(date(2024, 4, 1))
+    assert plan.monthly == D("250")
+    assert plan.up_to == D("1200")
 
 
 def test_template_shows_an_envelope_note() -> None:

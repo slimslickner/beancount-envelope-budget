@@ -15,12 +15,15 @@ from beancount_envelope_budget.report import (
     POOL_ALLOCATION,
     ReportEntry,
     SuggestionSummary,
+    _coverage_verdict,
     _top_entries,
+    build_budget,
     build_reports,
     build_suggestions,
     build_view,
     funding_explanation,
     funding_explanation_lines,
+    goal_monthly_contribution,
     month_statuses,
     plan_top_up,
     pool_ledger,
@@ -583,8 +586,10 @@ def test_build_suggestions_summary_includes_goals_and_the_pool() -> None:
     # Groceries 500 + Insurance 100 + Car 200 + Repairs 100 + Gifts 100
     # + Vacation's goal spread (333.33).
     assert summary.planned_total == D("1333.33")
+    # Fun has no plan and spends 40/month, which the plans do not cover.
+    assert summary.unplanned_average == D("40.00")
     assert summary.pool_average == D("2000.00")
-    assert summary.surplus == D("666.67")
+    assert summary.surplus == D("626.67")
 
 
 def test_build_suggestions_counts_overspent_months() -> None:
@@ -604,9 +609,10 @@ def test_build_suggestions_without_start() -> None:
 
 def test_suggestion_cells_and_summary_line() -> None:
     """The shared formatters render the row and the affordability line."""
-    line = suggestion_summary_line(SuggestionSummary(D(1000), D(800), 12))
-    assert "Plans allocate 1000.00/month" in line
-    assert "shortfall 200.00" in line
+    line = suggestion_summary_line(SuggestionSummary(D(1000), D(100), D(800), 12))
+    assert "Plans allocate 1000.00" in line
+    assert "unplanned spending averages 100.00/month" in line
+    assert "shortfall 300.00" in line
     suggestions = build_suggestions(_compute("plan_review.bean"))
     cells = {
         suggestion_cells(row)[0]: suggestion_cells(row) for row in suggestions.rows
@@ -679,3 +685,100 @@ def test_reports_rankings_match_their_labeled_month() -> None:
         date(2024, 2, 1): [("Groceries", D("150"))],
         date(2024, 3, 1): [],
     }
+
+
+def test_build_budget_rows_history_and_footer() -> None:
+    """The budget editor projects plans, history and the affordability footer."""
+    editor = build_budget(
+        _compute("plan_review.bean"),
+        date(2024, 3, 1),
+        today=date(2024, 4, 1),
+    )
+    assert [row.name for row in editor.rows] == [
+        "Car",
+        "Fun",
+        "Gifts",
+        "Groceries",
+        "Insurance",
+        "Repairs",
+        "Vacation",
+    ]
+    groceries = next(row for row in editor.rows if row.name == "Groceries")
+    assert groceries.current_monthly == D("500.00")
+    assert groceries.avg_short == D("600.00")
+    assert groceries.avg_long == D("600.00")
+    # A plan below its trailing spending reads under on both averages.
+    assert groceries.cover_short == "under"
+    assert groceries.cover_long == "under"
+    fun = next(row for row in editor.rows if row.name == "Fun")
+    assert fun.current_monthly is None
+    assert fun.avg_long == D("40.00")
+    assert fun.plan_label == "-"
+    assert fun.cover_long is None
+    # An up-to envelope shows its ceiling; a goal is read-only with a contribution.
+    insurance = next(row for row in editor.rows if row.name == "Insurance")
+    assert insurance.up_to == D("300.00")
+    assert insurance.plan_label == "100.00 up to 300.00"
+    # An allowance above spending is expected, so it is not marked over-saving.
+    assert insurance.cover_long is None
+    vacation = next(row for row in editor.rows if row.name == "Vacation")
+    assert vacation.is_goal is True
+    assert vacation.goal_contribution == D("333.33")
+    assert vacation.cover_long is None
+    # Grouped by parent, matching the Envelopes grid.
+    assert [group.parent for group in editor.groups] == ["Home", "Transport", None]
+    footing = editor.footing
+    assert footing is not None
+    assert footing.planned == D("1333.33")
+    assert footing.unplanned == D("40.00")
+    assert footing.pool_average == D("2000.00")
+    assert footing.left == D("626.67")
+
+
+def test_coverage_verdict_reads_a_plan_against_average() -> None:
+    """A plan reads under, over or high against an average; allowance caps it."""
+    assert _coverage_verdict(D("300"), D("500"), allowance=False) == "under"
+    assert _coverage_verdict(D("500"), D("500"), allowance=False) == "over"
+    assert _coverage_verdict(D("550"), D("500"), allowance=False) == "over"
+    assert _coverage_verdict(D("800"), D("500"), allowance=False) == "high"
+    assert _coverage_verdict(D("300"), D("500"), allowance=True) == "under"
+    assert _coverage_verdict(D("800"), D("500"), allowance=True) is None
+    assert _coverage_verdict(None, D("500"), allowance=False) is None
+    assert _coverage_verdict(D("300"), None, allowance=False) is None
+
+
+def test_build_budget_flags_a_later_plan() -> None:
+    """A plan after the effective month is flagged; one before it is not."""
+    result = _compute("budget_editor.bean")
+    before = build_budget(result, date(2024, 3, 1), today=date(2024, 4, 1))
+    groceries = next(row for row in before.rows if row.name == "Groceries")
+    assert groceries.later_plan is True
+    after = build_budget(result, date(2024, 7, 1), today=date(2024, 8, 1))
+    groceries = next(row for row in after.rows if row.name == "Groceries")
+    assert groceries.later_plan is False
+
+
+def test_build_budget_opened_mid_month() -> None:
+    """An envelope opened mid-month still appears, with no earlier history."""
+    editor = build_budget(
+        _compute("budget_editor.bean"),
+        date(2024, 2, 1),
+        today=date(2024, 2, 1),
+    )
+    rent = next(row for row in editor.rows if row.name == "Rent")
+    assert rent.current_monthly == D("2000.00")
+    # Every sampled month is before the envelope opened, so there is no history.
+    assert rent.avg_long is None
+
+
+def test_build_budget_without_start() -> None:
+    """A ledger without a start has no editor view."""
+    empty = BudgetResult(None, "USD", (), (), (), (), ())
+    assert build_budget(empty, date(2024, 1, 1)).has_start is False
+
+
+def test_goal_monthly_contribution() -> None:
+    """A goal's contribution is its goal spread over the whole schedule."""
+    envelope = _compute("plan_review.bean").envelope("Vacation")
+    assert envelope is not None
+    assert goal_monthly_contribution(envelope.envelope, date(2024, 3, 1)) == D("333.33")

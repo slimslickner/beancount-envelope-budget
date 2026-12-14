@@ -51,7 +51,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -62,27 +62,29 @@ from fava.ext import ExtensionConfigError, FavaExtensionBase, extension_endpoint
 from flask import g, has_app_context, jsonify, make_response, redirect, request
 
 from beancount_envelope_budget import actions, consolidate, plugin, writer
-from beancount_envelope_budget.core import BudgetResult, Plan, compute, iter_months
+from beancount_envelope_budget.core import (
+    BudgetResult,
+    EnvelopeReport,
+    Plan,
+    compute,
+    iter_months,
+)
 from beancount_envelope_budget.report import (
+    BUDGET_OVER_SAVING_FACTOR,
     MAX_MONTHS,
-    SUGGESTION_HEADERS,
-    SUGGESTION_LEGEND,
-    SUGGESTION_NOTE,
     ActivityLine,
+    BudgetEditor,
     BudgetView,
     Cell,
     MonthStatus,
     PlanLine,
     PoolEntry,
     Reports,
-    SuggestionRow,
-    Suggestions,
-    SuggestionSummary,
     ViewIndex,
     active_plan,
+    build_budget,
     build_envelope_history,
     build_reports,
-    build_suggestions,
     build_view,
     envelope_groups,
     funding_derivation_lines,
@@ -95,8 +97,6 @@ from beancount_envelope_budget.report import (
     plan_top_up,
     pool_entry_text,
     prepare_view,
-    suggestion_cells,
-    suggestion_summary_line,
     today_month,
 )
 
@@ -664,70 +664,54 @@ class Envelopes(FavaExtensionBase):
             return None
         return date_range.begin, date_range.end_inclusive
 
-    def suggestions(self) -> Suggestions:
-        """Build the Plan Review view.
+    def budget(self, month: str | None = None) -> BudgetEditor:
+        """Build the budget editor's view for an effective month.
 
-        Delegates to
-        :func:`beancount_envelope_budget.report.build_suggestions`, the single
-        implementation, so the tab and the CLI's ``suggest`` command share one
-        set of numbers. It reads the trailing window of completed months, not
-        the Fava date filter, since the review is always "the last year or so".
-
-        Returns:
-            The :class:`Suggestions`.
-        """
-        return build_suggestions(self._result(), on=self.today_month())
-
-    def suggestion_headers(self) -> tuple[str, ...]:
-        """Return the Plan Review table's column headings.
-
-        Returns:
-            The headings, from
-            :data:`~beancount_envelope_budget.report.SUGGESTION_HEADERS`.
-        """
-        return SUGGESTION_HEADERS
-
-    def suggestion_legend(self) -> tuple[tuple[str, str], ...]:
-        """Return the Plan Review's reading labels and their meanings.
-
-        Returns:
-            The ``(reading, meaning)`` pairs, from
-            :data:`~beancount_envelope_budget.report.SUGGESTION_LEGEND`, so the
-            tab defines the Reading column it shows.
-        """
-        return SUGGESTION_LEGEND
-
-    def suggestion_note(self) -> str:
-        """Return the Plan Review's experimental-feature caveat.
-
-        Returns:
-            The caveat, from
-            :data:`~beancount_envelope_budget.report.SUGGESTION_NOTE`.
-        """
-        return SUGGESTION_NOTE
-
-    def suggestion_cells(self, row: SuggestionRow) -> tuple[str, ...]:
-        """Render one Plan Review row as table cells.
+        Delegates to :func:`beancount_envelope_budget.report.build_budget`, the
+        single pure implementation. The effective month defaults to the current
+        month; the plan is read at that month's end (so a future month can be
+        set), while the history columns sample completed months relative to
+        today.
 
         Args:
-            row: The review row.
+            month: The effective month as ``YYYY-MM``, or ``None`` for the
+                current month.
 
         Returns:
-            The cells, aligned with :meth:`suggestion_headers`.
+            The :class:`BudgetEditor`.
         """
-        return suggestion_cells(row)
+        today = self.today_month()
+        return build_budget(
+            self._result(),
+            _parse_month(month) or today,
+            today=today,
+        )
 
-    def suggestion_summary(self, summary: SuggestionSummary) -> str:
-        """Describe the portfolio affordability check in one line.
+    @staticmethod
+    def budget_money(value: Decimal | None) -> str:
+        """Format an optional money amount for the editor.
 
         Args:
-            summary: The summary.
+            value: The amount, or ``None``.
 
         Returns:
-            The line, from
-            :func:`beancount_envelope_budget.report.suggestion_summary_line`.
+            The amount with two decimal places, or an empty string.
         """
-        return suggestion_summary_line(summary, self._result().operating_currency)
+        return "" if value is None else f"{value:.2f}"
+
+    @staticmethod
+    def budget_over_factor() -> str:
+        """Return the factor above a trailing average that reads "way over".
+
+        The editor compares each row's applied monthly amount against that
+        average live in the browser, so it needs the same threshold the server
+        used to render the row.
+
+        Returns:
+            :data:`~beancount_envelope_budget.report.BUDGET_OVER_SAVING_FACTOR`
+            as text.
+        """
+        return str(BUDGET_OVER_SAVING_FACTOR)
 
     def money(self, value: Decimal) -> str:
         """Format a money amount for display.
@@ -1310,6 +1294,8 @@ def _action_entries(params: Mapping[str, str], result: BudgetResult) -> list[Cus
     action = params.get("action")
     if action in ("fully_fund", "fund_available", "cleanup"):
         return _month_entries(action, params, result)
+    if action == "budget":
+        return _budget_entries(params, result)
     return [_action_entry(params, result)]
 
 
@@ -1356,6 +1342,167 @@ def _month_entries(
     return [
         actions.allocate(name, amount, on, currency) for name, amount in allocations
     ]
+
+
+#: How the editor names the money unit of a row's new value.
+BUDGET_UNITS = ("mo", "yr")
+
+#: An ``avgN`` monthly value, the one string a plan amount accepts.
+_AVG_PATTERN = re.compile(r"^avg[1-9]\d*$")
+
+#: The quantum plan amounts are rounded to, matching the ledger's cents.
+_CENT = Decimal("0.01")
+
+
+def _budget_entries(
+    params: Mapping[str, str],
+    result: BudgetResult,
+) -> list[Custom]:
+    """Turn the budget editor's submitted rows into plan directives.
+
+    Each changed row yields one ``plan`` (a new monthly amount, ``/yr`` divided
+    by twelve) or one ``unplan`` (its clear checkbox). Rows whose value is
+    blank, or equal to the plan already in force, yield nothing. Every row is
+    validated before any directive is returned, so a bad row writes nothing.
+
+    Args:
+        params: The submitted fields: ``month``, ``rows``, and per-index
+            ``envelope_N``, ``monthly_N``, ``unit_N`` and ``clear_N``.
+        result: The computed budget.
+
+    Returns:
+        One directive per changed row, in row order.
+
+    Raises:
+        ValueError: If the month is missing or malformed, a row names an unknown
+            envelope, a value is not a non-negative number (or ``avgN``), or no
+            row changed.
+    """
+    month = _parse_month(params.get("month"))
+    if month is None:
+        message = "a month is required, as YYYY-MM"
+        raise ValueError(message)
+    try:
+        count = int(params.get("rows", "0"))
+    except ValueError as error:
+        message = "the row count is not a number"
+        raise ValueError(message) from error
+    entries: list[Custom] = []
+    for index in range(count):
+        name = params.get(f"envelope_{index}")
+        if not name:
+            continue
+        report = result.envelope(name)
+        if report is None:
+            message = f"no such envelope: {name}"
+            raise ValueError(message)
+        at = _month_end(month)
+        day = _budget_day(report.envelope.opened, month)
+        if params.get(f"clear_{index}"):
+            entries.append(actions.unplan(name, day))
+            continue
+        raw = (params.get(f"monthly_{index}") or "").strip()
+        if not raw:
+            continue
+        value = _budget_value(raw, params.get(f"unit_{index}") or "mo")
+        if _same_plan(report, at, value):
+            continue
+        entries.append(actions.plan(name, day, monthly=value))
+    if not entries:
+        message = "no changes to save"
+        raise ValueError(message)
+    return entries
+
+
+def _budget_value(raw: str, unit: str) -> Decimal | str:
+    """Resolve a budget editor row's new value.
+
+    Args:
+        raw: The typed value: a number, or ``avgN`` for a monthly unit.
+        unit: ``"mo"`` or ``"yr"``.
+
+    Returns:
+        The monthly amount as a :class:`~decimal.Decimal`, or an ``avgN`` string.
+
+    Raises:
+        ValueError: If the value is not a non-negative number (a monthly unit
+            also accepts ``avgN``).
+    """
+    if unit == "yr":
+        try:
+            yearly = Decimal(raw)
+        except ArithmeticError as error:
+            message = f"a yearly value must be a number: {raw!r}"
+            raise ValueError(message) from error
+        if yearly < 0:
+            message = "a plan amount cannot be negative"
+            raise ValueError(message)
+        return (yearly / 12).quantize(_CENT, rounding=ROUND_HALF_UP)
+    value = _form_monthly(raw)
+    if isinstance(value, str):
+        if not _AVG_PATTERN.match(value):
+            message = f"a monthly value must be a number or avgN: {raw!r}"
+            raise ValueError(message)
+        return value
+    if value is None:
+        message = "a monthly value is required"
+        raise ValueError(message)
+    if value < 0:
+        message = "a plan amount cannot be negative"
+        raise ValueError(message)
+    return value
+
+
+def _same_plan(report: EnvelopeReport, at: date, value: Decimal | str) -> bool:
+    """Whether a new value matches the plan already in force.
+
+    An ``avgN`` matches only the same ``avgN``; a number matches a numeric plan
+    equal to the cent. So retyping what the plan already says writes nothing.
+
+    Args:
+        report: The envelope's report.
+        at: The date to evaluate the plan at.
+        value: The resolved new value.
+
+    Returns:
+        True when the plan in force already sets this value.
+    """
+    current = report.envelope.effective(at).monthly
+    if isinstance(value, str):
+        return current == value
+    if isinstance(current, Decimal):
+        return value.quantize(_CENT) == current.quantize(_CENT)
+    return False
+
+
+def _budget_day(opened: date, month: date) -> date:
+    """Return the date a new plan for a row carries.
+
+    The first of the effective month, or the envelope's ``open`` date when it
+    opened later, so a ``plan`` is never dated before its ``open``.
+
+    Args:
+        opened: The envelope's ``open`` date.
+        month: Any date within the effective month.
+
+    Returns:
+        The directive date.
+    """
+    first = month.replace(day=1)
+    return max(first, opened)
+
+
+def _month_end(month: date) -> date:
+    """Return the last day of a month.
+
+    Args:
+        month: Any date within the month.
+
+    Returns:
+        The last calendar day of that month.
+    """
+    first = month.replace(day=1)
+    return (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
 
 
 def _action_entry(params: Mapping[str, str], result: BudgetResult) -> Custom:
