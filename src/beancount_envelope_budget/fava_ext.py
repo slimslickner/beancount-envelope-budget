@@ -75,8 +75,10 @@ from beancount_envelope_budget.report import (
     ActivityLine,
     BudgetEditor,
     BudgetView,
+    CashFlow,
     Cell,
     MonthStatus,
+    Overview,
     PlanLine,
     PoolEntry,
     Reports,
@@ -84,6 +86,7 @@ from beancount_envelope_budget.report import (
     active_plan,
     build_budget,
     build_envelope_history,
+    build_overview,
     build_reports,
     build_view,
     envelope_groups,
@@ -119,6 +122,11 @@ _MONTH_PATTERN = re.compile(r"^\d{4}-\d{2}$")
 #: enough months after the visible window to centre it. A screen's worth on each
 #: side is what it takes; this is the right-hand half.
 _STRIP_TAIL = 24
+
+#: The size of an overview row's sparkline, in its own viewBox units; the CSS
+#: scales it to the cell, so these only set the drawing's proportions.
+_SPARK_WIDTH = 120
+_SPARK_HEIGHT = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -641,6 +649,110 @@ class Envelopes(FavaExtensionBase):
         bounds = self._filter_range()
         start, end = bounds if bounds is not None else (None, None)
         return build_reports(self._result(), start=start, end=end, index=self._index)
+
+    def overview(self) -> Overview:
+        """Build the long-horizon overview, for the Overview tab.
+
+        Delegates to :func:`beancount_envelope_budget.report.build_overview`, the
+        single pure implementation, so the tab's spending shares, cash-flow panel
+        and on-budget accounts all come from the one builder the CLI can reuse
+        too. The tab spans the budget's whole history; a date filter is out of
+        scope for now.
+
+        Returns:
+            The :class:`Overview`.
+        """
+        return build_overview(self._result(), index=self._index)
+
+    def sparkline(self, values: tuple[Decimal, ...]) -> str:
+        """Render a row's recent net spend as an inline SVG bar sparkline.
+
+        A plain, server-side graphic so the tab needs no JavaScript and no
+        charting dependency. Values are signed — spending draws up from the
+        baseline, a refund down — and scale to the row's own peak so the shape
+        reads on its own. When nothing is negative the bars use the full height
+        from the bottom, as a spending-only series should; a series with a refund
+        splits around a mid-baseline. The markup is inert (``aria-hidden``); the
+        tab shows the underlying figures in the month columns beside it.
+
+        Args:
+            values: The monthly net spend to plot, oldest first.
+
+        Returns:
+            The ``<svg>`` markup, or an empty string when there is nothing to
+            plot.
+        """
+        if not values:
+            return ""
+        peak = max((abs(value) for value in values), default=Decimal(0))
+        slot = _SPARK_WIDTH / len(values)
+        gap = slot * 0.2
+        half = _SPARK_HEIGHT / 2
+        refunded = any(value < 0 for value in values)
+        baseline = half if refunded else float(_SPARK_HEIGHT)
+        scale = half if refunded else float(_SPARK_HEIGHT)
+        bars: list[str] = []
+        for index, value in enumerate(values):
+            ratio = 0.0 if peak == 0 else float(value / peak)
+            height = abs(ratio) * scale
+            y = baseline - height if value >= 0 else baseline
+            x = index * slot + gap / 2
+            bars.append(
+                f'<rect x="{x:.2f}" y="{y:.2f}"'
+                f' width="{slot - gap:.2f}" height="{height:.2f}"></rect>'
+            )
+        base_rule = (
+            f'<line class="envelope-spark-base" x1="0" y1="{half}"'
+            f' x2="{_SPARK_WIDTH}" y2="{half}"></line>'
+            if refunded
+            else ""
+        )
+        return (
+            f'<svg class="envelope-spark" viewBox="0 0 {_SPARK_WIDTH} {_SPARK_HEIGHT}"'
+            ' preserveAspectRatio="none" aria-hidden="true">'
+            + base_rule
+            + "".join(bars)
+            + "</svg>"
+        )
+
+    def percent(self, fraction: Decimal | None) -> str:
+        """Format a share as a percentage.
+
+        Args:
+            fraction: The share as a fraction, or ``None``.
+
+        Returns:
+            The share to one decimal place, such as ``12.3%``, or an empty
+            string when there is no figure.
+        """
+        return "" if fraction is None else f"{fraction * 100:.1f}%"
+
+    def share_percent(self, value: Decimal, whole: Decimal) -> str:
+        """Format a value as a percentage of a whole, guarding a zero whole.
+
+        Args:
+            value: The figure, which may be negative.
+            whole: The figure it is measured against.
+
+        Returns:
+            The share to one decimal place, such as ``40.0%``, or an empty
+            string when ``whole`` is zero.
+        """
+        return "" if whole == 0 else f"{value / whole * 100:.1f}%"
+
+    def runway_text(self, flow: CashFlow) -> str:
+        """Describe the window's runway or surplus in a few words.
+
+        Args:
+            flow: The window's cash-flow summary.
+
+        Returns:
+            ``surplus`` when the average net is non-negative, else the months
+            the pool could absorb at the average burn.
+        """
+        if flow.surplus or flow.runway is None:
+            return "surplus"
+        return f"{flow.runway:.1f} months"
 
     def _filter_range(self) -> tuple[date, date] | None:
         """Resolve the window's active date filter as inclusive month bounds.

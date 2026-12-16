@@ -1,13 +1,18 @@
 {% set mode = request.args.get('view') %}
 {% set reports = mode == 'monthly_reports' %}
+{% set overview_mode = mode == 'overview' %}
 {% set budget = mode == 'budget' or mode == 'plan_review' %}
 {% set history_mode = mode == 'envelope' %}
 {% set dash = extension.reports() if reports else none %}
+{% set overview = extension.overview() if overview_mode else none %}
 {% set editor = extension.budget(request.args.get('month')) if budget else none %}
 {% set history = extension.history(request.args.get('envelope')) if history_mode else none %}
-{% set view = none if reports or budget or history_mode else extension.report(request.args.get('month'), request.args.get('months')) %}
-{% set has_start = dash.has_start if reports else editor.has_start if budget else history.has_start if history_mode else view.has_start %}
-{% set currency = dash.currency if reports else editor.currency if budget else history.currency if history_mode else view.currency %}
+{% set view = none if reports or overview_mode or budget or history_mode else extension.report(request.args.get('month'), request.args.get('months')) %}
+{% set has_start = dash.has_start if reports else overview.has_start if overview_mode else editor.has_start if budget else history.has_start if history_mode else view.has_start %}
+{% set currency = dash.currency if reports else overview.currency if overview_mode else editor.currency if budget else history.currency if history_mode else view.currency %}
+{% set overview_rows = request.args.get('rows') %}
+{% set overview_units = request.args.get('units') %}
+{% set overview_percent = overview_units == 'percent' %}
 {% set today = extension.today_month() %}
 {% set colors = extension.color_closing_balance %}
 {% set show_opening = extension.show_opening %}
@@ -1079,12 +1084,145 @@
       .envelope-history-consolidate {
         margin-top: 0.35rem;
       }
+      /* The Overview tab: per-envelope or per-parent spend across the whole
+         history, with summary columns and a server-rendered sparkline, then the
+         cash-flow panel and the on-budget accounts behind the Cash figure. */
+      .envelope-overview {
+        padding-bottom: 0.5rem;
+      }
+      /* The Rows toggle lives in the nav, in the same flexible middle slot the
+         month strip fills on the Envelopes tab, so it stays pinned and centred
+         instead of scrolling away with the content. */
+      .envelope-overview-rows {
+        display: flex;
+        gap: 0.5rem;
+        align-items: center;
+        justify-content: center;
+        flex: 1 1 0;
+        white-space: nowrap;
+      }
+      .envelope-overview-rows-label {
+        color: rgba(128, 128, 128, 1);
+      }
+      .envelope-overview-rows .envelope-tab {
+        padding: 0.1rem 0.6rem;
+      }
+      /* The section titles pin under the tab strip as their table scrolls up,
+         and stay at the left edge as the months scroll right. */
+      .envelope-overview-heading {
+        position: sticky;
+        top: 0;
+        left: 0;
+        z-index: 2;
+        width: max-content;
+        margin: 1rem 0 0.35rem;
+        padding-right: 0.5rem;
+        background: var(--background, #fff);
+      }
+      .envelope-overview-table {
+        /* Separate, like the grid: a sticky cell paints its own background and
+           border, or rows show through the collapsed border region. */
+        border-collapse: separate;
+        border-spacing: 0;
+        width: max-content;
+        margin-bottom: 0.5rem;
+      }
+      .envelope-overview-table th,
+      .envelope-overview-table td {
+        padding: 0.25rem 0.6rem;
+        border-bottom: 1px solid rgba(128, 128, 128, 0.35);
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+      .envelope-overview-table th.num,
+      .envelope-overview-table td.num {
+        text-align: right;
+      }
+      .envelope-overview-table thead th {
+        position: sticky;
+        top: 0;
+        z-index: 4;
+        text-align: right;
+        background-color: var(--background, #fff);
+        background-image: linear-gradient(
+          var(--table-header-background, rgba(128, 128, 128, 0.15)),
+          var(--table-header-background, rgba(128, 128, 128, 0.15))
+        );
+      }
+      /* The label column stays put during horizontal scroll, so a row's figures
+         read against their name however far the months scroll. */
+      .envelope-overview-table thead th:first-child,
+      .envelope-overview-table tbody th:first-child,
+      .envelope-overview-table tbody td:first-child {
+        position: sticky;
+        left: 0;
+        z-index: 1;
+        text-align: left;
+        background: var(--background, #fff);
+        box-shadow: inset -1px 0 0 rgba(128, 128, 128, 0.5);
+      }
+      .envelope-overview-table thead th:first-child {
+        z-index: 6;
+        background-color: var(--background, #fff);
+        background-image: linear-gradient(
+          var(--table-header-background, rgba(128, 128, 128, 0.15)),
+          var(--table-header-background, rgba(128, 128, 128, 0.15))
+        );
+      }
+      .envelope-overview-table .envelope-overview-sep {
+        border-left: 1px solid rgba(128, 128, 128, 0.5);
+      }
+      .envelope-overview-table tr.envelope-overview-kind > th {
+        text-align: left;
+        font-weight: 600;
+      }
+      .envelope-overview-table tr.envelope-overview-inflow > td:first-child,
+      .envelope-overview-table tr.envelope-overview-parent > td:first-child {
+        font-weight: 600;
+      }
+      .envelope-overview-parent {
+        color: rgba(128, 128, 128, 1);
+      }
+      .envelope-overview-summary {
+        margin: 0.25rem 0 0.5rem;
+        font-variant-numeric: tabular-nums;
+      }
+      .envelope-overview-drought .envelope-overview-mark {
+        color: var(--diff-negative, #973535);
+        font-size: 0.8em;
+        font-weight: 600;
+      }
+      /* The sparkline is a plain, server-rendered SVG; the cell scales it. Bars
+         sit above the baseline for spending, below it for a refund. */
+      .envelope-spark {
+        display: inline-block;
+        width: 6rem;
+        height: 1rem;
+        vertical-align: middle;
+      }
+      .envelope-spark rect {
+        fill: rgba(128, 128, 128, 0.75);
+      }
+      .envelope-spark-base {
+        stroke: rgba(128, 128, 128, 0.5);
+        stroke-width: 1;
+      }
     </style>
 
-    <h2>{{ 'Budget' if budget else 'Monthly Reports' if reports else 'Envelopes' }} <small>in {{ currency }}</small></h2>
+    <h2>{{ 'Budget' if budget else 'Monthly Reports' if reports else 'Overview' if overview_mode else 'Envelopes' }} <small>in {{ currency }}</small></h2>
 
     <div class="envelope-nav">
-      {% if not reports and not budget and not history_mode %}
+      {% if overview_mode %}
+        <span class="envelope-overview-rows">
+          <span class="envelope-overview-rows-label">Rows</span>
+          <a class="envelope-tab{{ '' if overview_rows == 'parents' else ' envelope-tab-active' }}" href="?view=overview{{ '&units=percent' if overview_percent else '' }}">Envelopes</a>
+          <a class="envelope-tab{{ ' envelope-tab-active' if overview_rows == 'parents' else '' }}" href="?view=overview&amp;rows=parents{{ '&units=percent' if overview_percent else '' }}">Parents</a>
+          <span class="envelope-overview-rows-label">View</span>
+          <a class="envelope-tab{{ '' if overview_percent else ' envelope-tab-active' }}" href="?view=overview{{ '&rows=parents' if overview_rows == 'parents' else '' }}">Amounts</a>
+          <a class="envelope-tab{{ ' envelope-tab-active' if overview_percent else '' }}" href="?view=overview&amp;units=percent{{ '&rows=parents' if overview_rows == 'parents' else '' }}">% of inflow</a>
+        </span>
+      {% endif %}
+      {% if not reports and not overview_mode and not budget and not history_mode %}
         <a class="envelope-today" href="?month={{ today.strftime('%Y-%m') }}&amp;months={{ view.months|length }}">Today</a>
         <span class="envelope-months">
           {% for link in extension.month_nav(view.months) %}
@@ -1126,8 +1264,9 @@
         {% endif %}
       {% endif %}
       <span class="envelope-nav-tabs">
-        <a class="envelope-tab{{ '' if reports or budget or history_mode else ' envelope-tab-active' }}" href="?">Envelopes</a>
+        <a class="envelope-tab{{ '' if reports or overview_mode or budget or history_mode else ' envelope-tab-active' }}" href="?">Envelopes</a>
         <a class="envelope-tab{{ ' envelope-tab-active' if reports else '' }}" href="?view=monthly_reports">Monthly Reports</a>
+        <a class="envelope-tab{{ ' envelope-tab-active' if overview_mode else '' }}" href="?view=overview">Overview</a>
         <a class="envelope-tab{{ ' envelope-tab-active' if budget else '' }}" href="?view=budget">Budget</a>
         <a class="envelope-tab{{ ' envelope-tab-active' if history_mode else '' }}" href="?view=envelope">Envelope History</a>
       </span>
@@ -1377,6 +1516,102 @@
                 {% endif %}
               </section>
             {% endfor %}
+          {% endif %}
+        {% endif %}
+      </div>
+    {% elif overview_mode %}
+      <div class="envelope-overview">
+        {% if not overview.months %}
+          <p>No months to show.</p>
+        {% else %}
+          {% set grid = overview.by_parent if overview_rows == 'parents' else overview.by_envelope %}
+          <table class="table envelope-overview-table">
+            <thead>
+              <tr>
+                <th>{{ 'Parent' if overview_rows == 'parents' else 'Envelope' }}</th>
+                {% for month in overview.months %}<th class="num{{ ' envelope-overview-sep' if loop.first else '' }}">{{ month.strftime('%Y-%m') }}</th>{% endfor %}
+                <th class="num envelope-overview-sep">Avg spend</th>
+                <th class="num">% of spend</th>
+                <th class="num">% of inflow</th>
+                <th class="envelope-overview-sep">Trend</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in grid %}
+                <tr class="envelope-overview-{{ row.kind }}">
+                  <td>{{ row.name }}{% if row.parent %} <small class="envelope-overview-parent">{{ row.parent }}</small>{% endif %}</td>
+                  {% set inflow_row = row.kind == 'inflow' %}
+                  {% for cell in row.cells %}{% set value = extension.share_percent(cell.amount, overview.inflow_cells[loop.index0]) if overview_percent else (extension.money(cell.amount) if cell.amount else '') %}{% set ident = (row.name | replace(' ', '_')) ~ '-' ~ cell.month.strftime('%Y%m') %}<td class="num{{ ' envelope-overview-sep' if loop.first else '' }}{{ ' envelope-neg' if cell.amount < 0 else '' }}{{ ' envelope-pop-host' if cell.detail else '' }}">{% if cell.detail %}<input type="checkbox" class="envelope-pop-toggle" id="ov-{{ ident }}"><label class="envelope-pop-label" for="ov-{{ ident }}">{{ value }}</label><label class="envelope-pop-backdrop" for="ov-{{ ident }}"></label><div class="envelope-detail">{% for line in cell.detail %}<a href="#context-{{ line.entry_hash }}">{{ line.date.isoformat() }} &middot; {{ extension.detail_text(line) }} &middot; {{ extension.money(line.amount) }}</a>{% endfor %}{% if cell.detail_total > cell.detail | length %}<span class="envelope-detail-more">and {{ cell.detail_total - cell.detail | length }} more</span>{% endif %}</div>{% else %}{{ value }}{% endif %}</td>{% endfor %}
+                  <td class="num envelope-overview-sep">{% if inflow_row %}—{% else %}{{ extension.money(row.average) }}{% endif %}</td>
+                  <td class="num">{% if inflow_row %}—{% else %}{{ extension.percent(row.share_of_spend) }}{% endif %}</td>
+                  <td class="num{{ ' envelope-neg' if row.share_of_inflow > 1 else '' }}">{{ extension.percent(row.share_of_inflow) }}</td>
+                  <td class="envelope-overview-sep">{{ extension.sparkline(row.spark) | safe }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+
+          <h3 class="envelope-overview-heading">Cash flow</h3>
+          <p class="envelope-overview-summary">
+            Inflow {{ extension.money(overview.cash_flow.inflow) }} &middot;
+            Spend {{ extension.money(overview.cash_flow.spend) }} &middot;
+            Net {{ extension.money(overview.cash_flow.net) }} &middot;
+            Avg net {{ extension.money(overview.cash_flow.average_net) }} &middot;
+            Runway {{ extension.runway_text(overview.cash_flow) }}
+            {%- if overview.cash_flow.savings_rate is not none %} &middot; Savings rate {{ extension.percent(overview.cash_flow.savings_rate) }}{% endif %}
+          </p>
+          <table class="table envelope-overview-table">
+            <thead>
+              <tr>
+                <th>Month</th>
+                <th class="num envelope-overview-sep">Inflow</th>
+                <th class="num">Spend</th>
+                <th class="num envelope-overview-sep">Net</th>
+                <th class="num">Cumulative</th>
+                <th class="num envelope-overview-sep">Avg inflow (12 mo)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for month in overview.cash_flow.months %}
+                <tr{{ ' class="envelope-overview-drought"' if month.drought else '' }}>
+                  <td>{{ month.month.strftime('%Y-%m') }}{% if month.drought %} <span class="envelope-overview-mark" title="outflow exceeds inflow">drought</span>{% endif %}</td>
+                  <td class="num envelope-overview-sep">{{ extension.money(month.inflow) }}</td>
+                  <td class="num">{{ extension.money(month.spend) }}</td>
+                  <td class="num envelope-overview-sep{{ ' envelope-neg' if month.net < 0 else '' }}">{{ extension.money(month.net) }}</td>
+                  <td class="num{{ ' envelope-neg' if month.cumulative < 0 else '' }}">{{ extension.money(month.cumulative) }}</td>
+                  <td class="num envelope-overview-sep">{{ extension.money(month.average_inflow) }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+
+          {% if overview.accounts %}
+            <h3 class="envelope-overview-heading">On-budget accounts</h3>
+            <table class="table envelope-overview-table">
+              <thead>
+                <tr>
+                  <th>Account</th>
+                  {% for month in overview.months %}<th class="num{{ ' envelope-overview-sep' if loop.first else '' }}">{{ month.strftime('%Y-%m') }}</th>{% endfor %}
+                  <th class="num envelope-overview-sep">Change</th>
+                  <th class="num">Share</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% set kinds = namespace(current=none) %}
+                {% for account in overview.accounts %}
+                  {% if account.kind != kinds.current %}
+                    <tr class="envelope-overview-kind"><th>{{ account.kind }}</th><td colspan="{{ overview.months | length + 2 }}"></td></tr>
+                    {% set kinds.current = account.kind %}
+                  {% endif %}
+                  <tr>
+                    <td>{{ account.account }}</td>
+                    {% for cell in account.cells %}<td class="num{{ ' envelope-overview-sep' if loop.first else '' }}{{ ' envelope-neg' if cell < 0 else '' }}">{% if cell %}{{ extension.money(cell) }}{% endif %}</td>{% endfor %}
+                    <td class="num envelope-overview-sep">{{ extension.money(account.change) }}</td>
+                    <td class="num">{{ extension.percent(account.share) }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
           {% endif %}
         {% endif %}
       </div>

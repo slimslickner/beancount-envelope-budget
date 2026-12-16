@@ -39,11 +39,14 @@ __all__ = [
     "BUDGET_OVER_SAVING_FACTOR",
     "BUDGET_SHORT_WINDOW",
     "BUDGET_WINDOW",
+    "OVERVIEW_ROLLING",
+    "OVERVIEW_SPARK",
     "SUGGESTION_HEADERS",
     "SUGGESTION_LEGEND",
     "SUGGESTION_NOTE",
     "SUGGESTION_WINDOW",
     "TOP_N",
+    "AccountRow",
     "ActivityLine",
     "AllocationLine",
     "BudgetEditor",
@@ -51,6 +54,8 @@ __all__ = [
     "BudgetEditorRow",
     "BudgetFooting",
     "BudgetView",
+    "CashFlow",
+    "CashFlowMonth",
     "Cell",
     "EnvelopeGroup",
     "EnvelopeHistory",
@@ -60,6 +65,9 @@ __all__ = [
     "HistoryMonth",
     "MonthReport",
     "MonthStatus",
+    "Overview",
+    "OverviewCell",
+    "OverviewRow",
     "PlanLine",
     "PoolEntry",
     "PoolLedger",
@@ -74,6 +82,7 @@ __all__ = [
     "active_plan",
     "build_budget",
     "build_envelope_history",
+    "build_overview",
     "build_reports",
     "build_suggestions",
     "build_view",
@@ -2269,6 +2278,37 @@ def _activity_line(event: ActivityEvent) -> ActivityLine:
     )
 
 
+def _spend_line(event: ActivityEvent) -> ActivityLine:
+    """Build an activity line whose amount reads as spend, not as an effect.
+
+    The overview's cells read spend as positive, so a posting's effect on its
+    envelope — negative for a purchase, positive for a refund — is negated to
+    match the figure the popover hangs from.
+
+    Args:
+        event: The activity event, carrying its source transaction.
+
+    Returns:
+        The :class:`ActivityLine`, with the amount signed as spend.
+
+    Examples:
+        >>> from beancount_envelope_budget.core import ActivityEvent
+        >>> _spend_line(
+        ...     ActivityEvent("Groceries", date(2024, 1, 1), Decimal("-5"))
+        ... ).amount
+        Decimal('5')
+    """
+    line = _activity_line(event)
+    return ActivityLine(
+        date=line.date,
+        amount=-line.amount,
+        entry_hash=line.entry_hash,
+        payee=line.payee,
+        transaction_narration=line.transaction_narration,
+        posting_narration=line.posting_narration,
+    )
+
+
 def _allocation_line(event: AllocationEvent) -> AllocationLine:
     """Build an allocation line, hashing its source directive.
 
@@ -4293,3 +4333,860 @@ def _budget_footing(
         left=_round_to_cent(pool_average - planned - unplanned),
         months=len(months),
     )
+
+
+# --- Overview: long-horizon spending shares and cash-flow health ---------------
+
+#: How many months a row's sparkline shows, capped at the window's length.
+OVERVIEW_SPARK = 12
+
+#: The window a cash-flow month's rolling average inflow spans, for windfall
+#: smoothing: a spike is read against the recent trend, not a bare month.
+OVERVIEW_ROLLING = 12
+
+#: The quantum the runway estimate is rounded to, so a wild division reads as a
+#: stable number of months rather than a long tail.
+_ONE_DECIMAL = Decimal("0.1")
+
+
+@dataclass(frozen=True, slots=True)
+class OverviewCell:
+    """One row's figure for one month, with the postings behind it.
+
+    Attributes:
+        month: The first day of the month.
+        amount: The row's net spend — or, for the inflow row, the money that
+            reached the pool — that month.
+        detail: The contributing postings, capped at :data:`MAX_DETAIL`, each
+            linking back to its source transaction in Fava.
+        detail_total: The full number of contributing postings, so the view can
+            note how many the cap left out.
+    """
+
+    month: date
+    amount: Decimal
+    detail: tuple[ActivityLine, ...] = ()
+    detail_total: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class OverviewRow:
+    """One envelope, parent, the inflow or the unassigned row of the grid.
+
+    A row's cells are the **net** spend charged to it in each month of the whole
+    window — spending positive, a refund negative, so a refund reduces the
+    spending it offsets. Its two summary shares read against the window's total
+    net spending and its inflow, and each is deliberately uncapped, so a row that
+    spends more than the money that came in reads above 100%; a net-positive
+    (refunded) row reads negative.
+
+    The first row is always the **inflow** — the money that reached the pool —
+    the grid's 100% baseline; an optional **unassigned** row carries any
+    deliberate pool-charged spending, so no money leaves the budget unaccounted.
+
+    Attributes:
+        name: The row's label — an envelope or parent name, ``Inflow`` or
+            ``Unassigned``.
+        kind: ``"envelope"``, ``"parent"``, ``"inflow"`` or ``"unassigned"``.
+        cells: One :class:`OverviewCell` per month, aligned with the overview's
+            months, each carrying its own contributing postings.
+        total: The row's net spend summed over the window.
+        average: The row's net spend divided by every month in the window.
+        share_of_spend: The row's share of the window's total net spending, as a
+            fraction; the rows sum to one.
+        share_of_inflow: The row's net spend as a fraction of the window's
+            inflow; it exceeds one when the row spends more than came in, and is
+            negative for a net-positive (refunded) row.
+        parent: The row's grouping label, or ``None``.
+    """
+
+    name: str
+    kind: str
+    cells: tuple[OverviewCell, ...]
+    total: Decimal
+    average: Decimal
+    share_of_spend: Decimal
+    share_of_inflow: Decimal
+    parent: str | None = None
+
+    @property
+    def amounts(self) -> tuple[Decimal, ...]:
+        """The row's figures per month, without the drill-down detail.
+
+        Examples:
+            >>> row = OverviewRow(
+            ...     "Groceries",
+            ...     "envelope",
+            ...     (OverviewCell(date(2024, 1, 1), Decimal("5")),),
+            ...     Decimal("5"),
+            ...     Decimal("5"),
+            ...     Decimal(0),
+            ...     Decimal(0),
+            ... )
+            >>> row.amounts
+            (Decimal('5'),)
+        """
+        return tuple(cell.amount for cell in self.cells)
+
+    @property
+    def spark(self) -> tuple[Decimal, ...]:
+        """The last :data:`OVERVIEW_SPARK` months of net spend, oldest first.
+
+        Examples:
+            >>> row = OverviewRow(
+            ...     "Groceries",
+            ...     "envelope",
+            ...     tuple(OverviewCell(date(2024, 1, 1), Decimal(i)) for i in range(20)),
+            ...     Decimal(0),
+            ...     Decimal(0),
+            ...     Decimal(0),
+            ...     Decimal(0),
+            ... )
+            >>> row.spark[0], row.spark[-1], len(row.spark)
+            (Decimal('8'), Decimal('19'), 12)
+        """
+        return self.amounts[-OVERVIEW_SPARK:]
+
+
+@dataclass(frozen=True, slots=True)
+class CashFlowMonth:
+    """One month of the overview's cash-flow panel.
+
+    Attributes:
+        month: The first day of the month.
+        inflow: The money that reached the pool this month — its positive
+            activity, the sum of income and other money coming in.
+        spend: The money that left the budget this month, net of any refunds —
+            envelope and unassigned spending together.
+        net: ``inflow - spend``; negative when the month outspent its income.
+        cumulative: The running sum of ``net`` from the window's first month.
+        average_inflow: The mean monthly inflow over the last
+            :data:`OVERVIEW_ROLLING` months ending here, so a windfall is read
+            against the recent trend.
+    """
+
+    month: date
+    inflow: Decimal
+    spend: Decimal
+    net: Decimal
+    cumulative: Decimal
+    average_inflow: Decimal
+
+    @property
+    def drought(self) -> bool:
+        """Whether the month's outflow exceeds its inflow.
+
+        Examples:
+            >>> CashFlowMonth(
+            ...     date(2024, 1, 1),
+            ...     Decimal(100),
+            ...     Decimal(120),
+            ...     Decimal(-20),
+            ...     Decimal(-20),
+            ...     Decimal(0),
+            ... ).drought
+            True
+        """
+        return self.spend > self.inflow
+
+
+@dataclass(frozen=True, slots=True)
+class CashFlow:
+    """The window's cash-flow health, month by month and summed.
+
+    Attributes:
+        months: One :class:`CashFlowMonth` per window month, oldest first.
+        inflow: The window's total inflow — the money that reached the pool.
+        spend: The window's total net spending, refunds netted off.
+        net: The window's net cash flow, ``inflow - spend``.
+        average_net: The window's mean monthly net.
+        runway: The months the pool could absorb at the average net burn — the
+            pool's closing balance divided by ``average_net`` — or ``None`` when
+            the average net is non-negative (a surplus, not a burn).
+        savings_rate: ``net / inflow`` as a fraction, or ``None`` when there was
+            no inflow to save from.
+    """
+
+    months: tuple[CashFlowMonth, ...]
+    inflow: Decimal
+    spend: Decimal
+    net: Decimal
+    average_net: Decimal
+    runway: Decimal | None
+    savings_rate: Decimal | None
+
+    @property
+    def surplus(self) -> bool:
+        """Whether the average net is non-negative, so there is no burn."""
+        return self.average_net >= 0
+
+
+@dataclass(frozen=True, slots=True)
+class AccountRow:
+    """One on-budget cash account's balance at each month end.
+
+    The row-axis view of the accounts the plan draws on: the same on-budget
+    accounts the grid's Cash popover lists for one month, now across the whole
+    window. The rows sum, month by month, to the Cash figure the grid shows.
+
+    Attributes:
+        account: The account's full name.
+        kind: The account's type — ``"Assets"`` or ``"Liabilities"``.
+        cells: The account's balance at each month end, aligned with the
+            overview's months; zero when the account held nothing that month.
+        change: The balance's change over the window, last cell minus first.
+        share: The account's share of the window's closing total cash, as a
+            fraction, or ``None`` when the total is zero.
+    """
+
+    account: str
+    kind: str
+    cells: tuple[Decimal, ...]
+    change: Decimal
+    share: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class Overview:
+    """A full-history, table-only view of spending shares and cash-flow health.
+
+    The Overview tab renders this: per-envelope or per-parent spend across every
+    month, with each row's average, its share of spending and its share of
+    inflow, then a cash-flow panel and the on-budget accounts behind the Cash
+    figure. It is pure and data only, so the tab — and any future caller — share
+    one set of numbers.
+
+    Attributes:
+        has_start: Whether the ledger has a start directive.
+        currency: The operating currency.
+        months: Every month in the window, ascending.
+        by_envelope: The inflow row, then one row per envelope, then the
+            unassigned row when there is any pool-charged spending.
+        by_parent: The inflow row, then one row per parent (its children rolled
+            up) with the parentless envelopes standing alone, then the unassigned
+            row when present.
+        accounts: One row per on-budget account, assets before liabilities.
+        cash_flow: The window's cash-flow panel.
+        total_spend: The window's total net spending, the denominator of every
+            row's share of spending.
+        inflow: The window's total inflow, the denominator of every row's share
+            of inflow.
+        inflow_cells: The window's inflow per month, aligned with :attr:`months`,
+            so a caller can read each row's share of that month's inflow.
+    """
+
+    has_start: bool
+    currency: str
+    months: tuple[date, ...]
+    by_envelope: tuple[OverviewRow, ...]
+    by_parent: tuple[OverviewRow, ...]
+    accounts: tuple[AccountRow, ...]
+    cash_flow: CashFlow
+    total_spend: Decimal
+    inflow: Decimal
+    inflow_cells: tuple[Decimal, ...] = ()
+
+
+def build_overview(
+    result: BudgetResult,
+    *,
+    index: ViewIndex | None = None,
+) -> Overview:
+    """Build a full-history overview of spending shares and cash-flow health.
+
+    Where :func:`build_reports` ranks envelopes per month, this pivots the same
+    spending into a long-horizon view: rows are envelopes or parents across
+    every month, each with its average net spend and its share of the window's
+    spend and inflow, beside a cash-flow panel (inflow, spend, net, cumulative
+    net, a rolling average inflow) and the on-budget accounts behind the Cash
+    figure. Rows pivot by envelope or by parent so a category's combined spend
+    reads beside its members, and every cell carries the postings behind it, so
+    the tab can drill from a figure into its transactions.
+
+    The first row is the **inflow** — the money that reached the pool — the
+    grid's 100% baseline; any deliberate pool-charged spending gets an
+    ``Unassigned`` row, so no money leaves the budget unaccounted.
+
+    The shares are deliberately uncapped and un-netted: with inflow 10,000 and
+    spend 12,000 a row can read 120%, because spending over income is the burn
+    signal, even when the pool can absorb it. And a row's spend is **net** of
+    its refunds, so a large refund can push a row's share negative.
+
+    Args:
+        result: The computed budget.
+        index: The precomputed :func:`prepare_view`, or ``None`` to build one
+            here. Pass one to avoid rebuilding the history-wide lookups on every
+            call. Its activity detail fills each cell's drill-down; without it
+            (no activity collected) the cells carry no postings.
+
+    Returns:
+        The :class:`Overview`. When tracking is not configured it has
+        ``has_start = False`` and no rows.
+
+    Examples:
+        >>> from beancount_envelope_budget.core import BudgetResult
+        >>> empty = BudgetResult(None, "USD", (), (), (), (), ())
+        >>> build_overview(empty).has_start
+        False
+    """
+    if result.start is None or not result.months:
+        return Overview(
+            has_start=False,
+            currency=result.operating_currency,
+            months=(),
+            by_envelope=(),
+            by_parent=(),
+            accounts=(),
+            cash_flow=CashFlow(
+                months=(),
+                inflow=Decimal(0),
+                spend=Decimal(0),
+                net=Decimal(0),
+                average_net=Decimal(0),
+                runway=None,
+                savings_rate=None,
+            ),
+            total_spend=Decimal(0),
+            inflow=Decimal(0),
+            inflow_cells=(),
+        )
+    if index is None:
+        index = prepare_view(result)
+    months = result.months
+    amounts, lines = _overview_envelope_spend(result, months, index.details)
+    visible = _overview_visible(result, months)
+    pool = _overview_pool(result, months, index.details)
+    grid = _overview_grid(result, months, amounts, lines, visible, pool)
+    cash_flow = _overview_cash_flow(
+        result, months, pool.inflow, grid.spend_by_month, grid.total_spend, grid.inflow
+    )
+    return Overview(
+        has_start=True,
+        currency=result.operating_currency,
+        months=months,
+        by_envelope=grid.by_envelope,
+        by_parent=grid.by_parent,
+        accounts=_overview_accounts(result, months),
+        cash_flow=cash_flow,
+        total_spend=grid.total_spend,
+        inflow=grid.inflow,
+        inflow_cells=pool.inflow,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _OverviewPool:
+    """The pool's activity, split into the grid's inflow and unassigned rows.
+
+    The pool's positive activity is money coming in (income and equivalents);
+    its negative activity is deliberate pool-charged spending. Split here so the
+    inflow row carries the former and an optional unassigned row the latter.
+
+    Attributes:
+        inflow: Money that reached the pool each month.
+        inflow_lines: The postings behind each inflow month.
+        unassigned: Deliberate pool-charged spending each month.
+        unassigned_lines: The postings behind each unassigned month.
+    """
+
+    inflow: tuple[Decimal, ...]
+    inflow_lines: tuple[tuple[ActivityLine, ...], ...]
+    unassigned: tuple[Decimal, ...]
+    unassigned_lines: tuple[tuple[ActivityLine, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _OverviewGrid:
+    """The overview grid's rows and the totals its shares read against.
+
+    Attributes:
+        by_envelope: The rows pivoted by envelope.
+        by_parent: The rows pivoted by parent.
+        total_spend: The window's total net spending.
+        inflow: The window's total inflow.
+        spend_by_month: The window's net spend each month.
+    """
+
+    by_envelope: tuple[OverviewRow, ...]
+    by_parent: tuple[OverviewRow, ...]
+    total_spend: Decimal
+    inflow: Decimal
+    spend_by_month: tuple[Decimal, ...]
+
+
+def _overview_envelope_spend(
+    result: BudgetResult,
+    months: tuple[date, ...],
+    details: Mapping[tuple[str, date], Sequence[ActivityEvent]],
+) -> tuple[
+    dict[str, tuple[Decimal, ...]],
+    dict[str, tuple[tuple[ActivityLine, ...], ...]],
+]:
+    """Collect each envelope's monthly net spend and the postings behind it.
+
+    Args:
+        result: The computed budget.
+        months: The window's months.
+        details: The activity events by ``(destination, month)``.
+
+    Returns:
+        ``(amounts, lines)``, each keyed by envelope name: the monthly net
+        spend, and the contributing postings per month.
+    """
+    amounts = {
+        report.name: tuple(_net_spend(row_for(report.rows, month)) for month in months)
+        for report in result.envelopes
+    }
+    lines = {
+        report.name: tuple(
+            tuple(_spend_line(event) for event in details.get((report.name, month), []))
+            for month in months
+        )
+        for report in result.envelopes
+    }
+    return amounts, lines
+
+
+def _overview_visible(
+    result: BudgetResult,
+    months: tuple[date, ...],
+) -> dict[str, bool]:
+    """Whether each envelope is open in any of the window's months.
+
+    Args:
+        result: The computed budget.
+        months: The window's months.
+
+    Returns:
+        A mapping from envelope name to whether it is visible in the window.
+    """
+    return {
+        report.name: any(_open_in(report.envelope, month) for month in months)
+        for report in result.envelopes
+    }
+
+
+def _overview_pool(
+    result: BudgetResult,
+    months: tuple[date, ...],
+    details: Mapping[tuple[str, date], Sequence[ActivityEvent]],
+) -> _OverviewPool:
+    """Split the pool's activity into the inflow and unassigned rows.
+
+    Args:
+        result: The computed budget.
+        months: The window's months.
+        details: The activity events by ``(destination, month)``.
+
+    Returns:
+        The :class:`_OverviewPool`.
+    """
+    events = tuple(details.get((POOL, month), []) for month in months)
+    return _OverviewPool(
+        inflow=tuple(_inflow(row_for(result.pool, month)) for month in months),
+        inflow_lines=tuple(
+            tuple(_activity_line(event) for event in month if event.amount > 0)
+            for month in events
+        ),
+        unassigned=tuple(_outflow(row_for(result.pool, month)) for month in months),
+        unassigned_lines=tuple(
+            tuple(_spend_line(event) for event in month if event.amount < 0)
+            for month in events
+        ),
+    )
+
+
+def _overview_cell(
+    month: date,
+    amount: Decimal,
+    lines: tuple[ActivityLine, ...],
+) -> OverviewCell:
+    """Build one cell, capping its contributing postings at ``MAX_DETAIL``.
+
+    Args:
+        month: The first day of the month.
+        amount: The cell's net spend (or inflow).
+        lines: Every contributing posting, for the row and month.
+
+    Returns:
+        The :class:`OverviewCell`.
+    """
+    return OverviewCell(
+        month=month,
+        amount=amount,
+        detail=lines[:MAX_DETAIL],
+        detail_total=len(lines),
+    )
+
+
+def _overview_row(
+    name: str,
+    kind: str,
+    parent: str | None,
+    cells: tuple[OverviewCell, ...],
+    *,
+    total_spend: Decimal,
+    inflow: Decimal,
+    count: int,
+) -> OverviewRow:
+    """Build one grid row from its cells and the window's totals.
+
+    Args:
+        name: The row's label.
+        kind: ``"envelope"``, ``"parent"``, ``"inflow"`` or ``"unassigned"``.
+        parent: The row's grouping label, or ``None``.
+        cells: The row's cells, aligned with the window's months.
+        total_spend: The window's total net spending, the share denominator.
+        inflow: The window's total inflow, the share denominator.
+        count: The number of months in the window.
+
+    Returns:
+        The :class:`OverviewRow`.
+    """
+    total = sum((cell.amount for cell in cells), Decimal(0))
+    return OverviewRow(
+        name=name,
+        kind=kind,
+        parent=parent,
+        cells=cells,
+        total=total,
+        average=_round_to_cent(total / count),
+        share_of_spend=total / total_spend if total_spend else Decimal(0),
+        share_of_inflow=total / inflow if inflow else Decimal(0),
+    )
+
+
+def _overview_parent_rows(
+    result: BudgetResult,
+    months: tuple[date, ...],
+    amounts: dict[str, tuple[Decimal, ...]],
+    lines: dict[str, tuple[tuple[ActivityLine, ...], ...]],
+    visible: dict[str, bool],
+    envelope_cells: dict[str, tuple[OverviewCell, ...]],
+    total_spend: Decimal,
+    inflow: Decimal,
+) -> list[OverviewRow]:
+    """Build the parent rows, rolling each parent's children up.
+
+    A parent row sums its children's net spend and merges their postings;
+    parentless envelopes stand on their own.
+
+    Args:
+        result: The computed budget.
+        months: The window's months.
+        amounts: Each envelope's monthly net spend.
+        lines: Each envelope's contributing postings per month.
+        visible: Whether each envelope is visible in the window.
+        envelope_cells: Each envelope's built cells.
+        total_spend: The window's total net spending.
+        inflow: The window's total inflow.
+
+    Returns:
+        The parent and parentless-envelope rows, in the grid's order.
+    """
+    count = len(months)
+    rows: list[OverviewRow] = []
+    for parent, names in envelope_groups(result):
+        members = [name for name in names if visible[name]]
+        if not members:
+            continue
+        if parent is None:
+            rows.extend(
+                _overview_row(
+                    name,
+                    "envelope",
+                    None,
+                    envelope_cells[name],
+                    total_spend=total_spend,
+                    inflow=inflow,
+                    count=count,
+                )
+                for name in members
+            )
+        else:
+            cells = tuple(
+                _overview_cell(
+                    months[index],
+                    sum((amounts[name][index] for name in members), Decimal(0)),
+                    tuple(line for name in members for line in lines[name][index]),
+                )
+                for index in range(count)
+            )
+            rows.append(
+                _overview_row(
+                    parent,
+                    "parent",
+                    None,
+                    cells,
+                    total_spend=total_spend,
+                    inflow=inflow,
+                    count=count,
+                )
+            )
+    return rows
+
+
+def _overview_grid(
+    result: BudgetResult,
+    months: tuple[date, ...],
+    amounts: dict[str, tuple[Decimal, ...]],
+    lines: dict[str, tuple[tuple[ActivityLine, ...], ...]],
+    visible: dict[str, bool],
+    pool: _OverviewPool,
+) -> _OverviewGrid:
+    """Assemble the overview grid's rows and totals.
+
+    Args:
+        result: The computed budget.
+        months: The window's months.
+        amounts: Each envelope's monthly net spend.
+        lines: Each envelope's contributing postings per month.
+        visible: Whether each envelope is visible in the window.
+        pool: The pool's split inflow and unassigned figures.
+
+    Returns:
+        The :class:`_OverviewGrid`.
+    """
+    count = len(months)
+    envelope_cells = {
+        name: tuple(
+            _overview_cell(months[index], cells[index], lines[name][index])
+            for index in range(count)
+        )
+        for name, cells in amounts.items()
+    }
+    unassigned_cells = tuple(
+        _overview_cell(
+            months[index], pool.unassigned[index], pool.unassigned_lines[index]
+        )
+        for index in range(count)
+    )
+    total_spend = sum(
+        (sum(amounts[name], Decimal(0)) for name in amounts if visible[name]),
+        Decimal(0),
+    ) + sum(pool.unassigned, Decimal(0))
+    inflow = sum(pool.inflow, Decimal(0))
+    inflow_cells = tuple(
+        _overview_cell(months[index], pool.inflow[index], pool.inflow_lines[index])
+        for index in range(count)
+    )
+    inflow_row = OverviewRow(
+        name="Inflow",
+        kind="inflow",
+        cells=inflow_cells,
+        total=inflow,
+        average=_round_to_cent(inflow / count),
+        share_of_spend=Decimal(0),
+        share_of_inflow=Decimal(1) if inflow else Decimal(0),
+    )
+    groups = envelope_groups(result)
+    envelope_rows = tuple(
+        _overview_row(
+            name,
+            "envelope",
+            parent,
+            envelope_cells[name],
+            total_spend=total_spend,
+            inflow=inflow,
+            count=count,
+        )
+        for parent, names in groups
+        for name in names
+        if visible[name]
+    )
+    unassigned_rows = (
+        (
+            _overview_row(
+                "Unassigned",
+                "unassigned",
+                None,
+                unassigned_cells,
+                total_spend=total_spend,
+                inflow=inflow,
+                count=count,
+            ),
+        )
+        if any(pool.unassigned)
+        else ()
+    )
+    parents = _overview_parent_rows(
+        result, months, amounts, lines, visible, envelope_cells, total_spend, inflow
+    )
+    spend_by_month = tuple(
+        sum(
+            (
+                amounts[report.name][index]
+                for report in result.envelopes
+                if visible[report.name]
+            ),
+            Decimal(0),
+        )
+        + pool.unassigned[index]
+        for index in range(count)
+    )
+    return _OverviewGrid(
+        by_envelope=(inflow_row, *envelope_rows, *unassigned_rows),
+        by_parent=(inflow_row, *parents, *unassigned_rows),
+        total_spend=total_spend,
+        inflow=inflow,
+        spend_by_month=spend_by_month,
+    )
+
+
+def _overview_cash_flow(
+    result: BudgetResult,
+    months: tuple[date, ...],
+    inflow_cells: tuple[Decimal, ...],
+    spend_by_month: tuple[Decimal, ...],
+    total_spend: Decimal,
+    inflow: Decimal,
+) -> CashFlow:
+    """Build the window's cash-flow panel.
+
+    Args:
+        result: The computed budget, for the pool's closing balance.
+        months: The window's months.
+        inflow_cells: The window's inflow each month.
+        spend_by_month: The window's net spend each month.
+        total_spend: The window's total net spending.
+        inflow: The window's total inflow.
+
+    Returns:
+        The :class:`CashFlow`.
+    """
+    flow_months: list[CashFlowMonth] = []
+    cumulative = Decimal(0)
+    for index, month in enumerate(months):
+        net = inflow_cells[index] - spend_by_month[index]
+        cumulative += net
+        window = inflow_cells[max(0, index - OVERVIEW_ROLLING + 1) : index + 1]
+        flow_months.append(
+            CashFlowMonth(
+                month=month,
+                inflow=inflow_cells[index],
+                spend=spend_by_month[index],
+                net=net,
+                cumulative=cumulative,
+                average_inflow=_round_to_cent(sum(window, Decimal(0)) / len(window)),
+            )
+        )
+    window_net = inflow - total_spend
+    average_net = _round_to_cent(window_net / len(months))
+    pool_balance = result.pool[-1].closing
+    runway = (
+        (pool_balance / -average_net).quantize(_ONE_DECIMAL)
+        if average_net < 0
+        else None
+    )
+    return CashFlow(
+        months=tuple(flow_months),
+        inflow=inflow,
+        spend=total_spend,
+        net=window_net,
+        average_net=average_net,
+        runway=runway,
+        savings_rate=window_net / inflow if inflow else None,
+    )
+
+
+def _overview_accounts(
+    result: BudgetResult,
+    months: tuple[date, ...],
+) -> tuple[AccountRow, ...]:
+    """Pivot the on-budget accounts into rows of month-end balances.
+
+    Args:
+        result: The computed budget.
+        months: The window's months.
+
+    Returns:
+        One :class:`AccountRow` per on-budget account, assets before
+        liabilities.
+    """
+    balances = {row.month: dict(row.accounts) for row in result.cash}
+    closing_total = result.cash[-1].balance if result.cash else Decimal(0)
+    rows: list[AccountRow] = []
+    for account in sorted({name for row in result.cash for name, _ in row.accounts}):
+        cells = tuple(
+            balances.get(month, {}).get(account, Decimal(0)) for month in months
+        )
+        rows.append(
+            AccountRow(
+                account=account,
+                kind=account.split(":", 1)[0],
+                cells=cells,
+                change=cells[-1] - cells[0],
+                share=(cells[-1] / closing_total if closing_total else None),
+            )
+        )
+    rows.sort(key=_account_sort_key)
+    return tuple(rows)
+
+
+def _net_spend(row: MonthRow) -> Decimal:
+    """Return a monthly row's net spend: spending positive, a refund negative.
+
+    Args:
+        row: A monthly row for an envelope.
+
+    Returns:
+        The month's net spend, so a refund (an inflow into the row) reduces it
+        and can make it negative.
+
+    Examples:
+        >>> _net_spend(MonthRow(date(2024, 1, 1), Decimal(0), Decimal(0), Decimal("-5")))
+        Decimal('5')
+        >>> _net_spend(MonthRow(date(2024, 1, 1), Decimal(0), Decimal(0), Decimal("5")))
+        Decimal('-5')
+    """
+    return -row.activity
+
+
+def _outflow(row: MonthRow) -> Decimal:
+    """Return the money that left a row this month, ignoring money coming in.
+
+    Args:
+        row: A monthly row for the pool.
+
+    Returns:
+        The month's spending, never negative.
+
+    Examples:
+        >>> _outflow(MonthRow(date(2024, 1, 1), Decimal(0), Decimal(0), Decimal("-5")))
+        Decimal('5')
+        >>> _outflow(MonthRow(date(2024, 1, 1), Decimal(0), Decimal(0), Decimal("5")))
+        Decimal('0')
+    """
+    return max(Decimal(0), -row.activity)
+
+
+def _inflow(row: MonthRow) -> Decimal:
+    """Return the money that reached a row this month, ignoring spending.
+
+    Args:
+        row: A monthly row for the pool.
+
+    Returns:
+        The month's inflow, never negative.
+
+    Examples:
+        >>> _inflow(MonthRow(date(2024, 1, 1), Decimal(0), Decimal(0), Decimal("5")))
+        Decimal('5')
+        >>> _inflow(MonthRow(date(2024, 1, 1), Decimal(0), Decimal(0), Decimal("-5")))
+        Decimal('0')
+    """
+    return max(Decimal(0), row.activity)
+
+
+def _account_sort_key(row: AccountRow) -> tuple[int, str]:
+    """Order account rows so assets come before liabilities.
+
+    Args:
+        row: The account row.
+
+    Returns:
+        A sort key: the account type's rank (assets first, liabilities next,
+        any other type last), then the account name.
+    """
+    ranks = {"Assets": 0, "Liabilities": 1}
+    return (ranks.get(row.kind, 2), _sort_key(row.account))

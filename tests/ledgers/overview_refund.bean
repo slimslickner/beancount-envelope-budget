@@ -1,0 +1,39 @@
+; A spend followed by a large refund, so the Overview's net spend goes negative
+; for that envelope and the cash-flow net sees the money come back.
+option "operating_currency" "USD"
+
+2020-01-01 open Assets:Checking USD
+  on-budget: TRUE
+2020-01-01 open Expenses:Travel USD
+  envelope: "Travel"
+2020-01-01 open Expenses:Rent USD
+  envelope: "Rent"
+2020-01-01 open Income:Salary USD
+2020-01-01 open Equity:Opening-Balances USD
+
+2023-12-31 * "Opening balance"
+  Assets:Checking            2000.00 USD
+  Equity:Opening-Balances   -2000.00 USD
+
+2024-01-01 custom "envelope" "start"
+2024-01-01 custom "envelope" "open" "Travel"
+2024-01-01 custom "envelope" "open" "Rent"
+2024-01-05 custom "envelope" "allocate" "Travel" 1000.00 USD
+2024-01-05 custom "envelope" "allocate" "Rent" 1000.00 USD
+
+2024-01-05 * "Salary"
+  Assets:Checking   1000.00 USD
+  Income:Salary    -1000.00 USD
+2024-01-10 * "Book flights"
+  Expenses:Travel   1200.00 USD
+  Assets:Checking  -1200.00 USD
+
+2024-02-05 * "Salary"
+  Assets:Checking   1000.00 USD
+  Income:Salary    -1000.00 USD
+2024-02-10 * "Rent"
+  Expenses:Rent       800.00 USD
+  Assets:Checking    -800.00 USD
+2024-02-15 * "Refund from airline"
+  Assets:Checking   1500.00 USD
+  Expenses:Travel  -1500.00 USD

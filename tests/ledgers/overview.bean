@@ -1,0 +1,45 @@
+; A three-month window with two parents' worth of spending, a drought in two of
+; the months, a net burn, and a credit card as a second on-budget account, so
+; the Overview tab's spend shares, cash-flow panel and account grid all read.
+option "operating_currency" "USD"
+
+2020-01-01 open Assets:Checking USD
+  on-budget: TRUE
+2020-01-01 open Liabilities:CreditCard:Visa USD
+  on-budget: TRUE
+2020-01-01 open Expenses:Groceries USD
+  envelope: "Groceries"
+2020-01-01 open Expenses:Rent USD
+  envelope: "Rent"
+2020-01-01 open Income:Salary USD
+2020-01-01 open Equity:Opening-Balances USD
+
+2023-12-31 * "Opening balance"
+  Assets:Checking            1200.00 USD
+  Equity:Opening-Balances   -1200.00 USD
+
+2024-01-01 custom "envelope" "start"
+2024-01-01 custom "envelope" "open" "Groceries"
+  parent: "Living"
+2024-01-01 custom "envelope" "open" "Rent"
+  parent: "Living"
+
+2024-01-05 * "Salary"
+  Assets:Checking   1000.00 USD
+  Income:Salary    -1000.00 USD
+2024-01-10 custom "envelope" "allocate" "Groceries" 400.00 USD
+2024-01-10 custom "envelope" "allocate" "Rent" 300.00 USD
+2024-01-20 * "Groceries"
+  Expenses:Groceries   1500.00 USD
+  Assets:Checking     -1500.00 USD
+
+2024-02-05 * "Salary"
+  Assets:Checking    500.00 USD
+  Income:Salary     -500.00 USD
+2024-02-20 * "Rent"
+  Expenses:Rent       300.00 USD
+  Assets:Checking    -300.00 USD
+
+2024-03-15 * "Groceries on Visa"
+  Expenses:Groceries            200.00 USD
+  Liabilities:CreditCard:Visa  -200.00 USD
