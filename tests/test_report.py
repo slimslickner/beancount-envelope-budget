@@ -18,6 +18,7 @@ from beancount_envelope_budget.report import (
     _coverage_verdict,
     _top_entries,
     build_budget,
+    build_overview,
     build_reports,
     build_suggestions,
     build_view,
@@ -782,3 +783,183 @@ def test_goal_monthly_contribution() -> None:
     envelope = _compute("plan_review.bean").envelope("Vacation")
     assert envelope is not None
     assert goal_monthly_contribution(envelope.envelope, date(2024, 3, 1)) == D("333.33")
+
+
+def test_overview_shares_sum_to_100() -> None:
+    """Every row's share of total spending sums to one across the window."""
+    overview = build_overview(_compute("overview.bean"))
+    assert overview.total_spend == D("2000")
+    assert sum((row.share_of_spend for row in overview.by_envelope), D(0)) == D(1)
+    assert sum((row.share_of_spend for row in overview.by_parent), D(0)) == D(1)
+
+
+def test_overview_parents_roll_up_their_children() -> None:
+    """A parent row's spend equals the sum of its children's."""
+    overview = build_overview(_compute("overview.bean"))
+    by_name = {row.name: row for row in overview.by_parent}
+    children = [row for row in overview.by_envelope if row.parent == "Living"]
+    assert by_name["Living"].kind == "parent"
+    assert by_name["Living"].total == sum((row.total for row in children), D(0))
+    # The inflow baseline leads both pivots; parentless envelopes stand alone.
+    assert overview.by_envelope[0].kind == "inflow"
+    assert overview.by_parent[0].kind == "inflow"
+    assert by_name["Inflow"].total == D("1500")
+
+
+def test_overview_share_of_inflow_can_exceed_100() -> None:
+    """A row that spends more than the window's inflow reads above 100%."""
+    overview = build_overview(_compute("overview.bean"))
+    groceries = next(row for row in overview.by_envelope if row.name == "Groceries")
+    assert overview.inflow == D("1500")
+    assert groceries.share_of_inflow > 1
+    assert round(groceries.share_of_inflow * 100, 1) == D("113.3")
+
+
+def test_overview_cash_flow_flags_droughts_and_runway() -> None:
+    """The panel marks drought months and reports the pool's runway."""
+    flow = build_overview(_compute("overview.bean")).cash_flow
+    assert [month.month for month in flow.months] == [
+        date(2024, 1, 1),
+        date(2024, 2, 1),
+        date(2024, 3, 1),
+    ]
+    assert [month.drought for month in flow.months] == [True, False, True]
+    assert flow.inflow == D("1500")
+    assert flow.spend == D("2000")
+    assert flow.net == D("-500")
+    assert flow.average_net == D("-166.67")
+    assert flow.runway == D("12.0")
+    assert flow.surplus is False
+    assert flow.savings_rate == D("-500") / D("1500")
+    assert flow.months[-1].cumulative == D("-500")
+    # The rolling average smooths the window's inflow.
+    assert [month.average_inflow for month in flow.months] == [
+        D("1000"),
+        D("750"),
+        D("500"),
+    ]
+
+
+def test_overview_reports_a_surplus_not_a_runway() -> None:
+    """A window that takes in more than it spends reads as a surplus."""
+    flow = build_overview(_compute("basic.bean")).cash_flow
+    assert flow.surplus is True
+    assert flow.runway is None
+
+
+def test_overview_accounts_reconcile_to_cash() -> None:
+    """The account rows sum to the Cash figure in every month."""
+    result = _compute("overview.bean")
+    overview = build_overview(result)
+    assert [row.kind for row in overview.accounts] == ["Assets", "Liabilities"]
+    checking = next(
+        row for row in overview.accounts if row.account == "Assets:Checking"
+    )
+    assert checking.cells == (D("700"), D("900"), D("900"))
+    assert checking.change == D("200")
+    for index, cash in enumerate(result.cash):
+        assert sum(row.cells[index] for row in overview.accounts) == cash.balance
+
+
+def test_overview_spark_is_capped_at_12_months() -> None:
+    """A long history's sparkline shows only the last 12 months."""
+    overview = build_overview(_compute("disney_2028.bean"))
+    assert len(overview.months) > 12
+    for row in overview.by_envelope:
+        assert len(row.spark) == 12
+        assert row.spark == row.amounts[-12:]
+
+
+def test_overview_without_start() -> None:
+    """A ledger without a start has no overview."""
+    empty = BudgetResult(None, "USD", (), (), (), (), ())
+    overview = build_overview(empty)
+    assert overview.has_start is False
+    assert overview.months == ()
+    assert overview.cash_flow.months == ()
+    assert overview.cash_flow.runway is None
+
+
+def test_overview_net_spend_lets_a_refund_go_negative() -> None:
+    """A refund reduces an envelope's spend, and its share can go negative."""
+    overview = build_overview(_compute("overview_refund.bean"))
+    travel = next(row for row in overview.by_envelope if row.name == "Travel")
+    assert travel.amounts == (D("1200"), D("-1500"))
+    assert travel.total == D("-300")
+    assert travel.average == D("-150")
+    assert travel.share_of_spend == D("-0.6")
+    assert travel.share_of_inflow == D("-0.15")
+    # The rows still sum to 100% of net spend.
+    assert sum((row.share_of_spend for row in overview.by_envelope), D(0)) == D(1)
+
+
+def test_overview_inflow_row_is_the_baseline() -> None:
+    """The top row carries the inflow, and reads 100% of it."""
+    overview = build_overview(_compute("overview_refund.bean"))
+    inflow = overview.by_envelope[0]
+    assert inflow.kind == "inflow"
+    assert inflow.amounts == overview.inflow_cells == (D("1000"), D("1000"))
+    assert inflow.total == D("2000")
+    assert inflow.share_of_inflow == D(1)
+    assert inflow.share_of_spend == 0
+
+
+def test_overview_cash_flow_sees_a_refund() -> None:
+    """A refund month's net reflects money coming back."""
+    flow = build_overview(_compute("overview_refund.bean")).cash_flow
+    assert [month.spend for month in flow.months] == [D("1200"), D("-700")]
+    assert [month.net for month in flow.months] == [D("-200"), D("1700")]
+    assert flow.net == D("1500")
+    assert flow.savings_rate == D("0.75")
+    assert flow.months[0].drought is True
+    assert flow.months[1].drought is False
+
+
+def test_overview_unassigned_row_only_when_pool_charged() -> None:
+    """Deliberate pool-charged spending gets an Unassigned row."""
+    overview = build_overview(_compute("overview_unassigned.bean"))
+    assert [row.kind for row in overview.by_envelope] == ["inflow", "unassigned"]
+    unassigned = overview.by_envelope[1]
+    assert unassigned.amounts == (D("20"),)
+    assert unassigned.total == D("20")
+    assert unassigned.share_of_spend == D(1)
+    # An all-enveloped ledger shows no such row.
+    enveloped = build_overview(_compute("overview.bean"))
+    assert all(row.kind != "unassigned" for row in enveloped.by_envelope)
+
+
+def test_overview_cells_carry_the_contributing_postings() -> None:
+    """Each cell lists the transactions behind its net spend."""
+    overview = build_overview(_compute("overview_refund.bean"))
+    travel = next(row for row in overview.by_envelope if row.name == "Travel")
+    spend, refund = travel.cells
+    assert spend.detail_total == 1
+    assert spend.detail[0].amount == D("1200")
+    assert spend.detail[0].entry_hash
+    # The refund month carries the refund, signed.
+    assert refund.detail_total == 1
+    assert refund.detail[0].amount == D("-1500")
+
+
+def test_overview_inflow_cell_lists_income_postings() -> None:
+    """The inflow row's cells list the income postings that reached the pool."""
+    overview = build_overview(_compute("overview_refund.bean"))
+    inflow = overview.by_envelope[0]
+    assert inflow.cells[0].detail_total == 1
+    assert inflow.cells[0].detail[0].amount == D("1000")
+    # An envelope with no activity that month has nothing to drill into.
+    rent = next(row for row in overview.by_envelope if row.name == "Rent")
+    assert rent.cells[0].detail == ()
+
+
+def test_overview_parent_cells_merge_their_children() -> None:
+    """A parent cell's figure and postings are its children's rolled up."""
+    overview = build_overview(_compute("overview.bean"))
+    living = next(row for row in overview.by_parent if row.name == "Living")
+    children = [row for row in overview.by_envelope if row.parent == "Living"]
+    assert living.cells[0].amount == sum(
+        (cell.cells[0].amount for cell in children), D(0)
+    )
+    assert living.cells[0].detail_total == sum(
+        cell.cells[0].detail_total for cell in children
+    )

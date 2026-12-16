@@ -2240,6 +2240,126 @@ def test_envelopes_tab_has_no_funding_overview() -> None:
     assert '<section class="envelope-month-overview">' not in html
 
 
+def test_overview_tab_is_rendered() -> None:
+    """The Overview tab shows the spend grid, cash-flow and accounts tables."""
+    html = _render(_extension("overview.bean"), {"view": "overview"})
+    assert "Overview" in html
+    assert 'href="?view=overview"' in html
+    assert "Avg spend" in html
+    assert "% of inflow" in html
+    assert "Cash flow" in html
+    assert "On-budget accounts" in html
+    # The sparkline is the tab's only graphic; one per grid row.
+    assert html.count("<svg") == 3
+
+
+def test_overview_toggles_to_parents() -> None:
+    """The rows toggle pivots the grid from envelopes to parents."""
+    html = _render(_extension("overview.bean"), {"view": "overview", "rows": "parents"})
+    assert ">Parent<" in html
+    assert 'href="?view=overview&amp;rows=parents"' in html
+    assert "Living" in html
+
+
+def test_overview_rows_toggle_is_pinned_in_the_nav() -> None:
+    """The rows toggle sits in the sticky nav, so it never scrolls away."""
+    html = _render(_extension("overview.bean"), {"view": "overview"})
+    start = html.index('<div class="envelope-nav">')
+    nav = html[start : html.index("</div>", html.index("envelope-nav-tabs", start))]
+    assert "envelope-overview-rows" in nav
+    assert 'href="?view=overview&amp;rows=parents"' in nav
+    # It is not in the scrolling content.
+    content = html[html.index('<div class="envelope-content">') :]
+    assert "envelope-overview-tools" not in content
+
+
+def test_overview_is_not_shown_by_default() -> None:
+    """The default report view is the ledger grid, not the overview."""
+    html = _render(_extension("basic.bean"), {"month": "2024-01", "months": "1"})
+    assert "Avg spend" not in html
+    assert 'href="?view=overview"' in html
+
+
+def test_overview_tab_uses_the_shared_scroll_box() -> None:
+    """The Overview sits in the one shared, window-sized scroll container."""
+    html = _render(_extension("overview.bean"), {"view": "overview"})
+    assert html.count('class="envelope-content"') == 1
+    assert '<div class="envelope-nav">' in html
+
+
+def test_overview_adapter_uses_the_pure_builder() -> None:
+    """The tab's figures come through the shared pure builder."""
+    extension = _extension("overview.bean")
+    overview = extension.overview()
+    assert overview.inflow == D("1500")
+    assert overview.cash_flow.runway == D("12.0")
+    assert extension.runway_text(overview.cash_flow) == "12.0 months"
+
+
+def test_overview_percent_and_sparkline() -> None:
+    """The adapter formats shares and draws an inert, signed sparkline."""
+    extension = _extension("basic.bean")
+    assert extension.percent(D("1.2")) == "120.0%"
+    assert extension.percent(None) == ""
+    assert extension.share_percent(D("40"), D("100")) == "40.0%"
+    assert extension.share_percent(D("-15"), D("100")) == "-15.0%"
+    assert extension.share_percent(D("5"), D("0")) == ""
+    assert extension.sparkline(()) == ""
+    markup = extension.sparkline((D(0), D("10")))
+    assert markup.startswith("<svg")
+    assert markup.count("<rect") == 2
+    # A flat, all-zero row draws zero-height bars rather than crashing.
+    assert extension.sparkline((D(0), D(0))).count("<rect") == 2
+    # A refund draws a baseline and a bar below it.
+    refunded = extension.sparkline((D("10"), D("-10")))
+    assert refunded.count("<rect") == 2
+    assert "envelope-spark-base" in refunded
+
+
+def test_overview_units_toggle_shows_percent_of_inflow() -> None:
+    """The units toggle switches the month cells to % of that month's inflow."""
+    extension = _extension("overview_refund.bean")
+    amounts = _render(extension, {"view": "overview"})
+    assert ">1200.00<" in amounts
+    assert ">-1500.00<" in amounts
+    percent = _render(extension, {"view": "overview", "units": "percent"})
+    assert 'href="?view=overview&amp;units=percent"' in percent
+    # The refund month reads -150% of its 1000 inflow; the inflow row reads 100%.
+    assert ">120.0%<" in percent
+    assert ">-150.0%<" in percent
+    assert ">100.0%<" in percent
+
+
+def test_overview_toggles_preserve_each_other() -> None:
+    """The Rows and View toggles keep the other parameter when combined."""
+    both = _render(
+        _extension("overview.bean"),
+        {"view": "overview", "rows": "parents", "units": "percent"},
+    )
+    assert 'href="?view=overview&amp;rows=parents&amp;units=percent"' in both
+    # Parents in percent mode still reads percentages, and no link is
+    # double-escaped (`&amp;amp;`) into a broken URL.
+    assert "133.3%" in both
+    assert "&amp;amp;" not in both
+
+
+def test_overview_cells_drill_into_their_transactions() -> None:
+    """A month cell opens the postings behind it, linking into Fava."""
+    html = _render(_extension("overview_refund.bean"), {"view": "overview"})
+    assert "envelope-pop-host" in html
+    assert "envelope-detail" in html
+    assert "#context-" in html
+    # The drill-down names the contributing transaction.
+    assert "Refund from airline" in html
+
+
+def test_overview_account_kind_headings_are_plain_sticky_cells() -> None:
+    """Account-type headings are ordinary cells, so they stick left."""
+    html = _render(_extension("overview.bean"), {"view": "overview"})
+    assert "<th>Assets</th>" in html
+    assert 'envelope-overview-kind"><th colspan' not in html
+
+
 def test_template_shows_the_prefill_reason(
     tmp_path: Path,
 ) -> None:

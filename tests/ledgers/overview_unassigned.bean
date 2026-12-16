@@ -1,0 +1,19 @@
+; A fee deliberately charged to the pool (envelope: "pool") with no envelopes
+; declared, so the Overview shows an Unassigned row rather than dropping it.
+option "operating_currency" "USD"
+
+2020-01-01 open Assets:Checking USD
+  on-budget: TRUE
+2020-01-01 open Expenses:Fees USD
+  envelope: "pool"
+2020-01-01 open Equity:Opening-Balances USD
+
+2023-12-31 * "Opening balance"
+  Assets:Checking            500.00 USD
+  Equity:Opening-Balances   -500.00 USD
+
+2024-01-01 custom "envelope" "start"
+
+2024-01-15 * "Bank fee"
+  Expenses:Fees       20.00 USD
+  Assets:Checking    -20.00 USD
